@@ -16,7 +16,7 @@ Against GNU sed 4.10 on an Apple M2 (instructions unless said otherwise):
 | `bench/long.sh`, 600 guarded rules | 275.7 G, 32 s | 13.3 G, 1.1 s |
 | a look-up in a megabyte of hold space | 177 ms | 55 µs |
 
-End to end, Sedno checking Lean's `Init.Prelude` on 4 processes takes about 42 s on GNU sed and about 13 s on sedes: the rest of that pipeline is not sed.
+End to end, Sedno checking Lean's `Init.Prelude` on 4 processes takes about 31–36 s on GNU sed and about 9–12 s on sedes: the rest of that pipeline is not sed.
 
 ## The contract
 
@@ -26,7 +26,7 @@ Refused today, among others: `-i`, `R`, the escapes `\d \o \x \c`, case conversi
 
 The contract is checked by differential fuzzing against GNU sed (about a million cases in the logs of the last round, five generators in `fuzz/`), by 161 cases in `cargo test` with GNU's answers written down, and by GNU sed's own test suite (`gnu-suite/`).
 
-Along the way the fuzzer found bugs in GNU sed, in the regex engine gnulib shares with glibc, and in macOS's regex; those are reported upstream.
+Along the way the fuzzer found bugs in GNU sed, in the regex engine gnulib shares with glibc, and in macOS's regex: see [sed-bugs](https://github.com/jasisz/sed-bugs).
 
 ## Build
 
