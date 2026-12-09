@@ -1,0 +1,10 @@
+target
+target-prof
+*.err
+astra.pid
+fuzz/out
+gnu-suite/work.*
+gnu-suite/out.*
+local-data
+target-pgo
+target-mi
