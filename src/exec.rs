@@ -832,9 +832,9 @@ impl<'a> Exec<'a> {
         if self.runs.due != u64::MAX {
             self.tick();
         }
-        let n = self.sc.cmds.len();
         let mut pc = 0;
-        while pc < n {
+        // (what every command needs, in 16 bytes: see `Hot`; one past the last ends the cycle)
+        while let Some(&h) = self.hot.get(pc) {
             // (profile: SEDES_PROF_SECS ends a long run early, as if by q, so its counters are printed)
             #[cfg(feature = "prof")]
             unsafe {
@@ -846,8 +846,6 @@ impl<'a> Exec<'a> {
                     }
                 }
             }
-            // (what every command needs, in 16 bytes: see `Hot`)
-            let h = self.hot[pc];
             if h.chain != 0 {
                 let x = self.replaced as usize;
                 let m = h.chain >> x;

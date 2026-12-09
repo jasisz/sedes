@@ -8,6 +8,9 @@ N = "a\nb\nc\nd\ne\nf\ng\nh\n"
 W = "".join(l + "\n" for l in ["the same line of forty bytes and some more to it"] * 2 + ["another line that is long enough for a search, once", "short", "short",
     "a line with, commas, and a tail that goes on and on and on", "a line with, commas, and a tail that goes on and on and on", "a line with, commas, and a tail that goes on and on and oN", "last"])
 R = "{v a|first}\n{v -b|second one}\n{v --ab|third}\n{v ab-|}\n{v |empty key}\n" + "{v zz|filler filler filler filler}\n" * 6 + "ab q\nb\n-b x y -b\na b a\n\nzz filler\n"
+L = "end\nxend\nthe end\nen\nd\nan end of it, and the end\nendendend\nabcdefgh\nabcdefghi\nxabcdefghijx\nabcdefg\n\nabcdefghabcdefghi\n"
+Z = "".join(l + "\n" for i in range(60) for l in [["ab-ab", "ab-ac", "aabaa", "aabbba", "xxyxx", "xxyyxxyy", "q", "", "aa", "abcabc-abcabc and more", "zz-zz", "xyx"][(i * 7 + i // 5) % 12]] * (1 + i % 3))
+M = "".join("-%d-%d-7-%d |" % (i, 99 - i, i * 3) + " rest " + "".join("{v -%d=e%d -%d }" % (j, j, (j * 5) % 40) for j in range(0, 60, 1 + i % 4)) + "\n" for i in range(12))
 C = [
  # captures: the gnulib model (DESIGN.md section 2)
  (['-E', r's/^((a|aa)){1,2}$/[\1|\2]/'], "aaa\n"),
@@ -81,6 +84,16 @@ c/'], "a\n"),
  (['/^{/{\nH\nd\n}\nG\ns/^\\(.*\\)\\n\\(.*\\n\\)*{v -*\\1|/<\\1>/'], R),
  (['/^{/{\nH\nd\n}\nG\n/^\\(.*\\) \\(\\(.*\\) \\)*\\1\\n/P\ns/^\\(.*\\)\\n\\(.*\\n\\)*{v -*\\1|\\(.*\\)}/<\\1=\\3>/'], R),
  (['/^{/{\nH\nd\n}\nG\ns/^\\([ab-]*\\) \\(.*\\n\\)*{v -*\\1|\\([^}]*\\)}/<\\1=\\3>/'], R),
+ # a regex that is nothing but a text (its place is the match), texts of one byte to more than eight, at the end
+ # of a buffer and of a short one
+ (['s/end/END/'], L), (['s/end/<&>/g'], L), (['-n', '/end/p'], L), (['s/end/X/2'], L), (['-n', 's/d/[&]/gp'], L),
+ (['s/abcdefg/7/;s/abcdefgh/8/'], L), (['s/abcdefghi/9/g'], L), (['-n', '/abcdefghij/p;/efgh$/p'], L), (['s/en*d/<&>/g;s/\\(end\\)/[\\1]/'], L),
+ (['$!N;s/end\\nx/|/;P;D'], L), (['-E', 's/end|end/2/g;s/abcdefgh(i|)/<&>/'], L), (['s/END/x/Ig'], L),
+ # a regex with a back-reference that can only match at the start of the buffer: its twin is asked or not as its
+ # answers were of use, over runs of lines that match and that do not
+ (['-n', '/^\\([a-z]*\\)-\\1$/p'], Z), (['s/^\\(a*\\)b*\\1$/<\\1>/'], Z), (['-n', '/^\\(.*\\)-\\1/p;/^\\(.\\)\\1/p'], Z),
+ ([':m\ns/^[^-|]*//\nt n\n:n\n/^|/b\ns/^-\\([0-9][0-9]*\\)\\([^0-9][^|]*|\\)\\(.*\\){v -\\1=\\([^}]*\\)}/\\4 \\2a\\3{K -\\1=\\4}/\nt m\ns/^-\\([^|]*|\\)/\\1a/\nt m'], M),
+ (['-E', '-n', 's/^(x+)(y*)\\1\\2?$/[\\1,\\2]/p'], Z), (['$!N;/^\\(.*\\)\\n\\1$/!P;D'], Z),
  # errors
  (['s/a/b'], "a\n"), (['s/\\(a/b/'], "a\n"), (['-E', 's/a{2,1}/b/'], "a\n"), (['b nowhere'], "a\n"), (['}'], "a\n"), (['{p'], "a\n"),
  (['s/a/\\1/'], "a\n"), (['y/ab/c/'], "a\n"), (['3,1!'], "a\n"), (['k'], "a\n"), (['s/a/b/gg'], "a\n"), (['s/a/b/0'], "a\n"), (['0p'], "a\n"), (['p;p x'], "a\n"),

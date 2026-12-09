@@ -3,10 +3,10 @@
 sedes ("a sed you can sit on") is a fast sed in Rust. It exists because Sedno, a Lean kernel written
 in sed, is bound by GNU sed's speed, but it is a general sed and is judged as one.
 
-## State of sedes, 2026-12-09 morning (the commit that adds section 15; binary `local-data/bin/sedes-n26`)
+## State of sedes, 2026-12-09 morning (the commit that adds section 16; binary `local-data/bin/sedes-n28`)
 
-**What it is.**  A sed in Rust, one dependency (memchr), 7,400 lines
-(8,300 with tests and fuzzers).  The contract: for every invocation it accepts, stdout,
+**What it is.**  A sed in Rust, one dependency (memchr), 7,700 lines
+(8,500 with tests and fuzzers).  The contract: for every invocation it accepts, stdout,
 the files of `w` and the exit status are byte for byte those of GNU sed
 4.10 under `LC_ALL=C`; what it cannot do exactly it refuses before reading
 any input.  It knows nothing of Sedno: every optimisation is stated on sed
@@ -16,15 +16,16 @@ and regex concepts and shows on `bench/`.  Local repository, no remote.
 
 | | GNU sed | sedes | |
 |---|---|---|---|
-| s8 (230 Sedno cycles, 12 M regex calls) | 120.7 G, 41.7 G cycles, 13.4 s, 580 MB | 11.88 G, 4.62 G cycles, 1.46 s, 115 MB | 10.2 times fewer instructions, 9 times cycles and wall, 5 times memory |
-| all.tasks (1,838 cycles, 89 M calls) | 923.4 G, 317.5 G, 99.5 s, 884 MB | 80.89 G, 32.4 G, 10.3 s, 164 MB | 11.4 times, 9.8 times, 9.7 times, 5.4 times |
+| s8 (230 Sedno cycles, 12 M regex calls) | 120.7 G, 41.7 G cycles, 13.4 s, 580 MB | 11.46 G, 4.52 G cycles, 1.39 s, 112 MB | 10.5 times fewer instructions, 9 times cycles and wall, 5 times memory |
+| all.tasks (1,838 cycles, 89 M calls) | 923.4 G, 317.5 G, 99.5 s, 884 MB | 78.04 G, 31.0 G, 9.6 s, 160 MB | 11.8 times, 10.2 times, 10.4 times, 5.5 times |
 | Sedno `arena-run` of Init.Prelude, 4 processes, wall | 42.2 s | 13.3 to 13.9 s (v0.2, section 10; v0.1 19.7 s) | not measured again since: the rest of the pipeline is not sed's |
-| `bench/run.sh`, 20 rows | | | 2.6 times (the back-reference row) to 273 times (`long fields: the third`), median 5.8 times; `N;P;D` with a back-reference 12.91 G against 0.50 G |
-| `bench/long.sh` (600 guarded rules, 1.2 M steps) | 275.7 G, 32 s | 13.32 G, 1.1 s | 20.7 times |
+| `bench/run.sh`, 20 rows | | | 2.6 times (the back-reference row) to 273 times (`long fields: the third`), median 5.8 times; `N;P;D` with a back-reference 12.91 G against 0.37 G; `s/end/END/` 205 M (section 16) |
+| `bench/long.sh` (600 guarded rules, 1.2 M steps) | 275.7 G, 32 s | 13.07 G, 1.0 s | 21.1 times |
 | `bench/inner.sh` (100 commands with one literal start) | 8.40 G / 2.70 G | 0.60 G / 0.35 G | 14 times / 7.7 times |
 | look-up in a megabyte of hold space, 2,000 look-ups | 177 ms a look-up (353 s), 13 MB | 55 µs a look-up, 1.285 G, 3.9 MB | 3,200 times |
-| the blow-up repro (section 14), hold of 0.7 / 5.6 / 45 / 179 kB | 21.9 / 37.7 / 165.8 / 589.1 M; 2.6 to 60 MB | 19.6 / 22.8 / 52.5 / 153.3 M; 1.5 to 5.1 MB | bounded; the build before section 14 passed 2 GB |
-| `fuzz/stress.py`, 523 look-up shapes with back-references | 62.4 G | 13.1 G; the worst single case 2.7 times GNU | section 15 |
+| the blow-up repro (section 14), hold of 0.7 / 5.6 / 45 / 179 kB | 21.9 / 37.7 / 165.8 / 589.1 M; 2.6 to 60 MB | 19.4 / 22.4 / 49.9 / 144.0 M; 1.5 to 5.5 MB | bounded; the build before section 14 passed 2 GB |
+| `fuzz/stress.py`, 523 look-up shapes with back-references | 62.4 G | 13.1 G; the worst single case 2.7 times GNU | section 15 (n26) |
+| Sedno's mark loop on a saved pattern space of 3.2 MB, 278 names | 301.8 G, 61.2 G cycles, 18.7 s, 1,720 MB | 0.95 G, 0.17 G cycles, 0.05 s, 13.4 MB | 320 times; section 16 |
 
 Both md5s are as required: s8 `58105507c47aa01226ebf655fbfceef5`,
 all.tasks `4c9efbcff401fdb2f9b56e4cb919b09b`.
@@ -51,22 +52,21 @@ all.tasks `4c9efbcff401fdb2f9b56e4cb919b09b`.
 
 **Fuzzing.**  Against GNU sed, every case one script and one input,
 stdout and exit status compared; a timeout of sedes alone counts as a
-difference.  In the logs kept: 1.02 M cases (`re` 625 k, `cmd` 219 k, `run`
-104 k, `grow` 41 k, `look` 25 k, and `leave`, the new one of section 15,
-8.5 k and 13 k more by hand; of them the debug build with its
-self-checks an eighth), plus `fuzz/stress.py` (1,800 cases).  The rounds of today
-(sections 13 to 15) ended with DIFF 0 on fresh seeds each; the 27
+difference.  In the logs kept: 1.14 M cases (`re` 672 k, `cmd` 234 k, `run`
+112 k, `grow` 53 k, `look` 34 k, `leave` 32 k; of them the debug build
+with its self-checks an eighth), plus `fuzz/stress.py` (2,300 cases).  The rounds of today
+(sections 13 to 16) ended with DIFF 0 on fresh seeds each; the 27
 differences in the older logs are the ones sections 8, 11 and 14 tell of,
 each fixed or turned into a refusal.  GNU's own test suite: the harness
-is in `gnu-suite/`.  `cargo test`: 161 cases with GNU's answers written
+is in `gnu-suite/`.  `cargo test`: 179 cases with GNU's answers written
 down, release and debug.  The gate of a step: both of these, the five
 modes on fresh seeds (`re` 20 k, `cmd` 15 k, `run` 8 k, `grow` 6 k, `look`
 4 k; `local-data/gate2.sh`), both md5s, `bench/`.
 
 **Open.**
 
-1. `s/end/END/` and other literal starts are 2 to 3 % over the build of
-   section 12 (section 15, found and left open).
+1. (closed in section 16: the literal rows are under the build of
+   section 12, a regex that is only text 11 % under.)
 2. A search that needs the backtracker's memory pays for the steps made
    without it: the worst stress case is 2.7 times GNU (section 15).
 3. `G` without a copy (40 % of a look-up in a megabyte; section 14).
@@ -75,9 +75,9 @@ modes on fresh seeds (`re` 20 k, `cmd` 15 k, `run` 8 k, `grow` 6 k, `look`
    engine per match.
 5. The heavy Init declaration (section 15) is Sedno's to shorten more
    than sedes': with the kernel of
-   Sedno 853c6cc it is accepted in 5,227 G instructions, 7.5 minutes and
-   164 MB (n18: 5,642 G); with the kernel before, no verdict in 20
-   minutes on any build.
+   Sedno 853c6cc it is accepted in 3,334 G instructions, 4.5 minutes and
+   171 MB (n26: 5,227 G; n18: 5,642 G; section 16); with the kernel
+   before, no verdict in 20 minutes on n18 and n24.
 6. `R`, `\x` and the case conversions are refused though nothing in
    gnulib makes them hard: no user has asked.
 7. The sampler does not attach on this machine since this morning.
@@ -1267,7 +1267,7 @@ not built.
 
 ### Found and left open
 
-- `s/end/END/` is 3.3 % over n8 (231.4 M, now 239.1 M), `/end/p` 3 %,
+- (Found and closed in section 16.)  `s/end/END/` is 3.3 % over n8 (231.4 M, now 239.1 M), `/end/p` 3 %,
   a literal that never matches 1.7 %: section 13's, not looked for then
   (its table rounds to 10 M).  Not found in an hour without the sampler;
   the hot loop of `exec.rs` got its `Hot` array in that round.
@@ -1276,3 +1276,136 @@ not built.
 - A second budget-free start for searches that need the memory at once
   (the 2.7 times above) would need to know it before walking: the twin
   cannot say.
+
+## 16. Sixth round 12-09 (morning): the literal rows taken back, a regex that is only text, and a twin that is asked while it tells
+
+### The loss on literal starts (open item 1 of section 15)
+
+`s/end/END/` was 3.3 % over the build of section 12 (n8), `/end/p` 3 %, a
+miss 1.7 %, the plain copy 1.4 %.  The one commit between the two builds
+is 1,600 lines, so there was nothing to bisect by commits; `sample` hangs
+on attach here, but instruction sampling by `xctrace` works
+(`local-data/xt/inst-sample.sh`, copied from Gruszka's; per function
+only, the per-line shares skid).  The functions of n8 and n26 side by
+side showed no single place: 40 instructions a line spread over five.
+What they were, each found by taking it out and counting:
+
+| what | instructions a line | now |
+|---|---|---|
+| the search for the literal start was a call (`starts`, since `exec_grown` shares it); in n8 it was part of the caller | 12 to 15 | its own small function again, `exec_pre`, which hands on to `exec_found` by a jump |
+| two bound checks for every command (`pc < n`, then `hot[pc]`) | 3 | one: the cycle ends where `hot.get(pc)` has nothing |
+| `Occ::changed` kept two counters, a 64-bit epoch and a 32-bit stamp | 3 | one 32-bit counter; the epoch is put together from it and a high half where it is read |
+| the check whether `runs` has members due, every cycle | 3 | stays (it is what section 14 needs), paid for by the two above |
+| the bytes after the first of the literal start were loaded into a register each (six of them, twelve registers saved at every call) | 8 | compared eight at a time: the buffer's eight bytes at the place, or its last eight moved down |
+
+Where the search for the start is inlined matters in both directions:
+inlined into `match_regex` it made every regex without a literal start
+pay for the registers (`s/[aeiou]/_/g` +2.5 %); as a function of its own
+that also holds the automaton's call it cost a miss 15 instructions.
+The shape kept: `exec` is a test and a call, `exec_pre` is the search and
+nothing else.
+
+**A regex that is nothing but a text** (no group, no assertion, no
+choice: `literal()` says the tree matches exactly the bytes it gave)
+has its match where the text first stands: the leftmost place, and no
+other length.  `exec_found` answers so without entering the automaton
+(`all_lit`; debug builds ask the automaton too and compare).  This is the
+commonest regex there is.
+
+| row (200,000 lines; instructions, M) | n8 | n26 | n27 |
+|---|---|---|---|
+| `s/end/END/` | 231.1 | 238.5 | 205.0 (-11.3 % to n8) |
+| `/end/p` | 190.4 | 196.2 | 169.4 (-11.0 %) |
+| `/zzz/p` (all misses) | 120.6 | 123.9 | 120.1 (-0.4 %) |
+| `s/zzzq/X/` | 162.8 | 165.2 | 161.8 (-0.6 %) |
+| `p` | 102.6 | 104.0 | 102.6 |
+
+All 20 rows of `bench/run.sh` are at or under n26 and at or under n8
+(the least: `s///g` of a class -1.5 %, many commands -1.7 %).  s8 11.87 G
+to 11.47 G (-3.3 %), all.tasks 80.85 G to 78.15 G (-3.3 %), both md5s as
+required; `bench/long.sh` 13.32 G to 13.11 G.
+
+What did not work: a search that learns which two bytes of a text tell
+(memchr's packed pair with the pair chosen by the false stops counted):
+built, and worth 3 % on the case below, where the search is already at
+the speed of memory; taken out again.
+
+### The twin of an anchored regex with a back-reference
+
+Sedno's mark loop asks, for each name on a list, whether the hold space
+has its record: `s/^-\([0-9][0-9]*\)\([^0-9][^X]*X\)\(.*\){v -\1|\([^}]*\)}/.../`
+on a pattern space of megabytes, nine in ten a miss.  The backtracker
+already looks for `{v -` with the digits of group 1 and `|` as one text
+(`needle`, section 14), and its part is small.  The cost was the twin:
+the regex with `.*` for `\1`, run by the automaton over the whole buffer
+before every search, to say no (it never does here: some record is
+always there) and to give the longest end (which is never the end of
+the match).  86 % of the instructions of the loop.
+
+A regex that can only match at the start of the buffer does not need
+the twin for a place.  So its twin is asked while its answers are of
+use (`run_bt_zero`): a no, or a longest end that the search then
+reaches (which ends the search at the first match).  After an answer
+that was neither, calls are made without it, twice as many after each
+such answer (1, 3, 7, ...), the search then bounded by the end of the
+buffer.  A search made without the twin that cost more than the twin's
+pass would have (its steps at `BT_STEP` instructions, against the bytes
+of the buffer and `BT_TWIN`, the 512 instructions of a twin's call
+before its first byte) doubles the number of useless answers in a row
+that are needed before the twin is left out again.  Debug builds run
+the twin all the same and check that it has a match wherever the search
+found one, and that no match ends after the twin's.
+
+`BT_TWIN` at 128 and at 2,048: the same on every row to four digits.  At
+0 the two-line `N;P;D` is not recognised (its search is five steps, more
+instructions than its buffer has bytes), and nothing is gained there.
+
+| | GNU sed | n27 | n28 |
+|---|---|---|---|
+| the mark loop on a saved pattern space of Sedno (3.2 MB, 278 names, 50 found; `local-data/gcm`) | 301.8 G, 61.2 G cycles, 18.7 s, 1,720 MB | 5,505 M, 1,174 M cycles, 0.36 s, 13.4 MB | 945 M, 168 M cycles, 0.05 s, 13.4 MB |
+| a call of it | 1,086 M | 19.8 M | 3.4 M: one search for the text, at 0.2 cycles a byte |
+| `N;P;D` with a back-reference (`bench/run.sh`) | 12.91 G | 476.2 M | 370.7 M (-22 %) |
+| the back-reference row (not anchored: only the tables made in a function of their own) | 14.44 G | 5,571 M | 5,474 M (-1.7 %) |
+| s8 / all.tasks | | 11.49 G / 78.18 G | 11.46 G / 78.04 G |
+| the blow-up repro, four sizes | | 19.7 / 22.9 / 52.3 / 152.8 M | 19.4 / 22.4 / 49.9 / 144.0 M |
+
+The heavy declaration of Init of section 15
+(`Array.extract_append_extract._proof_1_3`, kernel of Sedno 853c6cc, one
+process under guard, the two builds side by side): n27 ACCEPT in 5,177.1 G
+instructions, 406.9 s, 172 MB; n28 ACCEPT in 3,334.0 G, 272.8 s, 171 MB
+(-35.6 % instructions, -33 % wall; the same verdict line).  n26 was
+5,226 G.
+
+The other rows of `bench/run.sh` are within 0.05 % of n27 by the least
+of seven runs (the least of three moves by 0.3 % on this machine under
+load: `copy` read 103.1 and 102.6 for the same binary).
+
+### The gate of this round
+
+`cargo test` release and debug (179 cases, 18 of them new: texts of one
+to nine bytes at the end of buffers long and short, anchored
+back-references over runs of lines that match and do not, the mark loop
+in small).  Fuzz on fresh seeds, one process at a time: n27 `re` 20 k,
+`grow` 6 k, `look` 4 k, `leave` 6 k; n28, which holds both steps, all of
+it: `re` 20 k, `cmd` 15 k, `run` 8 k, `grow` 6 k, `look` 4 k, `leave` 6 k,
+the debug build `re` 4 k + 3 k, `look` 1 k, `leave` 2.5 k, and `leave` on
+inputs of up to 40 lines (`LINES=40`: one regex asked many times in a
+process, which is what the twin's rule needs) 4 k release and 2.5 k
+debug.  DIFF 0, with one remark: the debug build with its second search
+(`SEDES_BT_MEMO`) ran out of the fuzzer's 10 s on two of the long inputs,
+as the debug build of n26 does on the same two; with `TMO=240` it
+answers as GNU sed does.  `fuzz/stress.py` on three seeds, 458 cases:
+GNU 55.4 G, n26 11.68 G, n27 11.65 G, n28 11.65 G (two of the three seeds
+0.1 to 0.2 % over n27, the third 0.3 % under), the worst case 2.5 times
+GNU, DIFF 0.
+
+### Open after this round
+
+- The twin of a regex that is not anchored is still run before every
+  search: there it gives the place.  The back-reference row is the
+  slowest of `bench/run.sh` against GNU (2.6 times).
+- A search for a text in megabytes is at the speed of memory; a mark
+  loop that asks 278 times walks 0.9 GB.  That is the script's to
+  change, not the engine's.
+- `xctrace` samples by instructions here (`local-data/xt`); `sample`
+  still hangs.

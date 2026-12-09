@@ -12,7 +12,7 @@ use nfa::starts_at_zero;
 use std::collections::{HashMap, HashSet};
 
 pub type Regs = Vec<(isize, isize)>;
-const PRE_N: usize = 7;
+const PRE_N: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -34,6 +34,8 @@ pub struct Regex {
     pre: [u8; PRE_N],
     /// `pre` is the whole literal start the automaton looks for
     pre_whole: bool,
+    /// the regex is `pre` and nothing else: where it stands is the match
+    all_lit: bool,
     /// there is an `inner`; and the calls to let by before it is asked again
     has_inner: bool,
     in_wait: u32,
@@ -69,28 +71,77 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
+            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
     }
     #[inline]
     pub fn exec(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
-        let mut from = from;
         if self.eng.is_none() {
             self.build();
         }
         if occ.grown {
             return self.exec_grown(buf, from, mode, regs, occ);
         }
-        let k = self.pre_len as usize;
-        let mut at = usize::MAX;
-        if k != 0 {
-            at = self.starts(buf, from, k, occ);
-            if at == usize::MAX {
-                #[cfg(feature = "prof")]
-                {
-                    self.prof.0 += 1;
-                }
-                return false;
+        if self.pre_len != 0 {
+            return self.exec_pre(buf, from, mode, regs, occ);
+        }
+        #[cfg(feature = "prof")]
+        {
+            let t = unsafe { ticks() };
+            let r = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, regs, occ);
+            self.prof.0 += 1;
+            self.prof.1 += unsafe { ticks() } - t;
+            self.prof.2 += r as u64;
+            self.prof_bytes += (buf.len() - from) as u64;
+            return r;
+        }
+        #[cfg(not(feature = "prof"))]
+        self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, regs, occ)
+    }
+    /// The same for a regex with a literal start, which is looked for
+    /// first.  Nothing but that search is here: a miss, the commonest
+    /// answer, sets up no more than the search needs, and where a regex
+    /// without a literal start is called nothing of this is in the way.
+    #[inline(never)]
+    fn exec_pre(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        let at = self.starts(buf, from, self.pre_len as usize, occ);
+        if at == usize::MAX {
+            #[cfg(feature = "prof")]
+            {
+                self.prof.0 += 1;
             }
+            return false;
+        }
+        self.exec_found(buf, from, at, mode, regs, occ)
+    }
+    /// The same for a regex with a literal start, which first stands at
+    /// `at`.  A regex that is nothing but that text has its match there:
+    /// the leftmost place, and no other length.
+    #[inline(never)]
+    fn exec_found(&mut self, buf: &[u8], from: usize, at: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        let mut from = from;
+        let mut at = at;
+        if self.all_lit {
+            #[cfg(debug_assertions)]
+            {
+                let mut r0 = Regs::new();
+                let want = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, &mut r0, occ);
+                assert!(want, "a regex that is a text: the text stands, the automaton has no match");
+                if mode != Mode::Bool {
+                    assert_eq!(&r0[..], &[(at as isize, (at + self.pre_len as usize) as isize)][..], "a regex that is a text: another match");
+                }
+            }
+            #[cfg(feature = "prof")]
+            {
+                self.prof.0 += 1;
+                self.prof.2 += 1;
+            }
+            if mode != Mode::Bool {
+                regs.clear();
+                regs.push((at as isize, (at + self.pre_len as usize) as isize));
+            }
+            return true;
+        }
+        {
             if self.has_inner {
                 if self.in_wait > 0 {
                     self.in_wait -= 1;
@@ -183,11 +234,11 @@ impl Regex {
                 cur = p + 1;
             }
         }
-        if i.epoch == occ.epoch && at >= i.from && (i.at == usize::MAX || at <= i.at) {
+        if i.epoch == occ.epoch() && at >= i.from && (i.at == usize::MAX || at <= i.at) {
             return if i.at != usize::MAX { from } else { usize::MAX };
         }
         let r = i.finder.find(&buf[at..]);
-        i.epoch = occ.epoch;
+        i.epoch = occ.epoch();
         i.from = at;
         match r {
             Some(x) => {
@@ -210,14 +261,14 @@ impl Regex {
     fn exec_grown(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         let k = self.pre_len as usize;
         let mut at = usize::MAX;
-        let ep = occ.epoch;
+        let ep = occ.epoch();
         if self.en_epoch == ep {
             // (the automaton goes on from where it stood, if this is the same search)
         } else if k != 0 {
             // the literal start is looked for in what was added
             let known = self.np_epoch == ep && from >= self.np_from as usize;
             let q = if known { std::cmp::max(from, self.np_upto.saturating_sub(k - 1)) } else { from };
-            at = self.starts(buf, q, k, occ);
+            at = self.starts_grown(buf, q, k, occ);
             if at == usize::MAX {
                 #[cfg(feature = "prof")]
                 {
@@ -264,16 +315,34 @@ impl Regex {
     }
     /// where the first bytes of a match first stand at or after `from`
     /// (usize::MAX: nowhere)
-    #[inline]
+    #[inline(never)]
+    fn starts_grown(&self, buf: &[u8], from: usize, k: usize, occ: &mut Occ) -> usize {
+        self.starts(buf, from, k, occ)
+    }
+    #[inline(always)]
     fn starts(&self, buf: &[u8], from: usize, k: usize, occ: &mut Occ) -> usize {
-        let pre = &self.pre[..k];
+        // (the bytes after the first are compared eight at a time, where
+        // eight stand in the buffer: two registers, not one for every byte)
+        let want = u64::from_le_bytes(self.pre);
+        let mask = u64::MAX >> (8 * (PRE_N - k));
         let mut q = from;
         #[cfg(feature = "prof")]
         unsafe { PROF_PRE[0] += 1; }
-        while let Some(i) = occ.next(pre[0], buf, q) {
+        while let Some(i) = occ.next(self.pre[0], buf, q) {
             #[cfg(feature = "prof")]
             unsafe { PROF_PRE[1] += 1; }
-            if buf.len() - i >= k && buf[i + 1..i + k].iter().zip(&pre[1..]).all(|(x, y)| x == y) {
+            let n = buf.len();
+            if let Some(c) = buf.get(i..i + PRE_N) {
+                if (u64::from_le_bytes(c.try_into().unwrap()) ^ want) & mask == 0 {
+                    return i;
+                }
+            } else if n >= PRE_N {
+                // (the last eight bytes of the buffer, moved down to where `i` is)
+                let c = u64::from_le_bytes(buf[n - PRE_N..].try_into().unwrap()) >> (8 * (i + PRE_N - n));
+                if n - i >= k && (c ^ want) & mask == 0 {
+                    return i;
+                }
+            } else if at_end(&buf[i..], &self.pre[..k]) {
                 return i;
             }
             q = i + 1;
@@ -336,6 +405,9 @@ impl Regex {
             self.pre[..k].copy_from_slice(&l[..k]);
             self.pre_len = k as u8;
             self.pre_whole = k == l.len() && relaxed.is_none();
+            // (the regex is that text and nothing else: no group to report,
+            // no other way to match)
+            self.all_lit = self.pre_whole && self.nsub == 0 && !self.icase && !self.asserts && literal(&self.ast, &mut Vec::new());
         }
         if self.pre_len != 0 && !self.icase {
             if let Some((text, jump)) = inner_literal(&self.ast, if self.pre_whole && !self.has_backref { Some(&self.pre[..self.pre_len as usize]) } else { None }) {
@@ -396,7 +468,7 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
+            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
     }
 }
 
@@ -479,6 +551,13 @@ fn inner_literal(t: &parse::Ast, jump: Option<&[u8]>) -> Option<(Vec<u8>, Option
     }
     best.truncate(32);
     if best.is_empty() { None } else { Some((best, None)) }
+}
+
+/// `pre` stands at the start of `rest`, the last bytes of a buffer.
+#[cold]
+#[inline(never)]
+fn at_end(rest: &[u8], pre: &[u8]) -> bool {
+    rest.len() >= pre.len() && rest[..pre.len()] == *pre
 }
 
 /// The bytes every match of `t` begins with, appended to `out`.  true: `t`
@@ -589,11 +668,13 @@ pub struct Occ {
     /// only grown at its end (`N`, `G`) is not changed in this sense: what
     /// is known of its bytes stays true, and a regex that has failed on it
     /// goes on from where it stood (see `Saved`).
-    pub epoch: u64,
+    /// (its low half, which is also the stamp of what is known of a byte
+    /// and never 0, and its high half)
+    ver: u32,
+    hi: u32,
     /// the buffer has grown at its end in this epoch: only then is anything
     /// kept for going on (a search on a buffer that never grows pays nothing)
     pub grown: bool,
-    ver: u32,
     e: Box<[OccE; 256]>,
 }
 /// Of one byte: its first `n` places, which are all it has below `upto`.
@@ -607,20 +688,29 @@ struct OccE {
 const OCC_N: usize = 5;
 impl Occ {
     pub fn new() -> Occ {
-        Occ { epoch: 1, grown: false, ver: 1, e: Box::new([OccE { stamp: 0, upto: 0, n: 0, pos: [0; OCC_N] }; 256]) }
+        Occ { ver: 1, hi: 0, grown: false, e: Box::new([OccE { stamp: 0, upto: 0, n: 0, pos: [0; OCC_N] }; 256]) }
     }
     /// the buffer is another one now, or the same with other bytes
     #[inline]
     pub fn changed(&mut self) {
-        self.epoch += 1;
-        self.grown = false;
         self.ver = self.ver.wrapping_add(1);
+        self.grown = false;
         if self.ver == 0 {
-            for e in self.e.iter_mut() {
-                e.stamp = 0;
-            }
-            self.ver = 1;
+            self.wrapped();
         }
+    }
+    #[cold]
+    fn wrapped(&mut self) {
+        for e in self.e.iter_mut() {
+            e.stamp = 0;
+        }
+        self.ver = 1;
+        self.hi += 1;
+    }
+    /// the count of the changes told by `changed`
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        (self.hi as u64) << 32 | self.ver as u64
     }
     /// the first place of `b` in `buf` at or after `from`
     #[inline]
@@ -636,8 +726,9 @@ impl Occ {
             return memchr::memchr(b, &buf[from..]).map(|i| i + from);
         }
         let e = &mut self.e[b as usize];
-        if e.stamp != self.ver {
-            e.stamp = self.ver;
+        let ver = self.ver;
+        if e.stamp != ver {
+            e.stamp = ver;
             e.upto = 0;
             e.n = 0;
         }
@@ -767,6 +858,16 @@ struct BtState {
     /// scratch: the bytes that must follow the way out of a loop
     needle: Vec<u8>,
     found: Vec<u32>,
+    /// The twin of a regex that can only match at the start of the buffer
+    /// is asked for two things, a no and the longest end.  While it gives
+    /// neither (`tw_streak` answers in a row, more than `tw_need`), calls
+    /// are made without it, twice as many after every answer of no use
+    /// (`tw_wait` to go, of `tw_backoff`); a search without it that cost
+    /// more than its pass over the buffer doubles `tw_need`.
+    tw_wait: u32,
+    tw_backoff: u32,
+    tw_need: u32,
+    tw_streak: u32,
 }
 
 struct BtLoop {
@@ -943,6 +1044,9 @@ const BT_STEP: usize = 16;
 /// the steps a search is given without the memory, as a part of the nodes
 /// times the places (no constant: measured at a quarter and at four times)
 const BT_ALONE: (u64, u64) = (1, 1);
+/// instructions of a call of the twin before its first byte (the twin of
+/// a short buffer costs this, not its bytes; measured at 128 and 2048 too)
+const BT_TWIN: u64 = 512;
 /// the registers have no name: the memory is not in use, or was not when
 /// they were put on the trail
 const BT_NO_ID: u32 = u32::MAX;
@@ -1072,7 +1176,7 @@ impl Engine {
         #[cfg(feature = "prof")]
         let mut skipped = 0usize;
         let sv = &self.sv;
-        if occ.grown && self.keep && sv.epoch == occ.epoch && sv.from == from && sv.len <= len {
+        if occ.grown && self.keep && sv.epoch == occ.epoch() && sv.from == from && sv.len <= len {
             // the same search on a buffer that has only grown: on from where it stood
             if sv.len == len || sv.s == 0 {
                 return false;
@@ -1324,7 +1428,7 @@ impl Engine {
         let _ = tail_seen;
         if last == usize::MAX {
             if occ.grown && self.keep {
-                self.sv = Saved { epoch: occ.epoch, len, from, gstart, s: s as u32, gknown };
+                self.sv = Saved { epoch: occ.epoch(), len, from, gstart, s: s as u32, gknown };
             }
             return false;
         }
@@ -1731,6 +1835,76 @@ impl Engine {
         self.run_bt(buf, from, mode, regs, occ, budget)
     }
 
+    /// `run_bt` for a regex that matches at the start of the buffer or
+    /// nowhere, asked there.  Its twin is needed for no place: it is asked
+    /// for a no and for the longest end, and while it gives neither, calls
+    /// are made without it (see `tw_wait`).
+    #[inline(never)]
+    fn run_bt_zero(&mut self, buf: &[u8], mode: Mode, regs: &mut Regs, occ: &mut Occ, budget: u64) -> bool {
+        let n = self.nsub + 1;
+        let alone = self.bt.tw_wait > 0;
+        let bound;
+        if alone {
+            self.bt.tw_wait -= 1;
+            bound = buf.len() as isize;
+        } else {
+            if !self.relaxed.as_mut().unwrap().exec(buf, 0, usize::MAX, Mode::Span, regs, occ) {
+                self.bt.tw_streak = 0;
+                self.bt.tw_backoff = 0;
+                return false;
+            }
+            debug_assert!(regs[0].0 == 0);
+            bound = regs[0].1;
+        }
+        let st = &mut self.bt;
+        st.trail.clear();
+        st.trail_id.clear();
+        st.trail_g.clear();
+        if st.first.is_empty() {
+            bt_tables(&self.nfa, st);
+        }
+        st.ahead.clear();
+        st.far.clear();
+        st.far_from = usize::MAX;
+        let mut bt = Bt { nfa: &self.nfa, buf, n, id: BT_NO_ID, best_end: -1, bound, bool_mode: mode == Mode::Bool, done: false, memo: false, steps: budget, st };
+        bt.dfs(self.nfa.start, 0);
+        let (best_end, done, memo, used) = (bt.best_end, bt.done, bt.memo, budget.saturating_sub(bt.steps));
+        let st = &mut self.bt;
+        if alone {
+            // (debug builds: the twin has a match wherever this regex has one, and none ends later)
+            #[cfg(debug_assertions)]
+            {
+                let mut r2 = Regs::new();
+                let t = self.relaxed.as_mut().unwrap().exec(buf, 0, usize::MAX, Mode::Span, &mut r2, occ);
+                assert!(t || !(best_end >= 0 || done), "a match without the twin's");
+                assert!(!t || best_end <= r2[0].1, "a match longer than the twin's");
+            }
+            // what the search cost, against the twin's pass over the buffer
+            if memo || used.saturating_mul(BT_STEP as u64) > buf.len() as u64 + BT_TWIN {
+                st.tw_need = st.tw_need.saturating_mul(2).saturating_add(1);
+                st.tw_streak = 0;
+                st.tw_backoff = 0;
+                st.tw_wait = 0;
+            }
+        } else if best_end == bound {
+            st.tw_streak = 0;
+            st.tw_backoff = 0;
+        } else {
+            st.tw_streak = st.tw_streak.saturating_add(1);
+            if st.tw_streak > st.tw_need {
+                st.tw_backoff = st.tw_backoff.saturating_mul(2).saturating_add(1);
+                st.tw_wait = st.tw_backoff;
+            }
+        }
+        if best_end >= 0 {
+            regs.clear();
+            regs.extend_from_slice(&st.best);
+            regs[0] = (0, best_end);
+            return true;
+        }
+        done
+    }
+
     /// `budget`: the steps before the memory is taken up
     fn run_bt(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ, budget: u64) -> bool {
         let n = self.nsub + 1;
@@ -1746,6 +1920,9 @@ impl Engine {
             st.regs.resize(n, (-1, -1));
             st.prev.clear();
             st.prev.resize(n, (-1, -1));
+        }
+        if self.nfa.only_at_zero && from == 0 {
+            return self.run_bt_zero(buf, mode, regs, occ, budget);
         }
         let mut steps = budget;
         let mut memo = false;
@@ -1772,21 +1949,7 @@ impl Engine {
             st.trail_id.clear();
             st.trail_g.clear();
             if st.first.is_empty() {
-                st.first = firsts(&self.nfa);
-                st.loops = bt_loops(&self.nfa, &st.first);
-                (st.key_mask, st.track) = bt_key(&self.nfa);
-                st.heads = bt_heads(&self.nfa);
-                for (i, (l, h)) in st.loops.iter_mut().zip(st.heads.iter()).enumerate() {
-                    l.head = *h != u64::MAX && !st.track && l.rkind == LV_NONE;
-                    if let (true, St::Split(_, b)) = (l.rkind != LV_NONE, self.nfa.st[i]) {
-                        (l.nk, l.nb) = match bt_fixed(&self.nfa, b, st.track) {
-                            None => (NK_ASK, 0),
-                            Some(v) if v.is_empty() => (NK_NONE, 0),
-                            Some(v) if v.len() == 1 => (NK_ONE, v[0]),
-                            Some(_) => (NK_MORE, 0),
-                        };
-                    }
-                }
+                bt_tables(&self.nfa, st);
             }
             st.ahead.clear();
             st.far.clear();
@@ -1812,6 +1975,27 @@ impl Engine {
                 return false;
             }
             from = p + 1;
+        }
+    }
+}
+
+/// What a search reads of the regex, made at the first search: the first
+/// bytes of every node, the loops over one set, the groups of the key.
+#[cold]
+fn bt_tables(nfa: &Nfa, st: &mut BtState) {
+    st.first = firsts(nfa);
+    st.loops = bt_loops(nfa, &st.first);
+    (st.key_mask, st.track) = bt_key(nfa);
+    st.heads = bt_heads(nfa);
+    for (i, (l, h)) in st.loops.iter_mut().zip(st.heads.iter()).enumerate() {
+        l.head = *h != u64::MAX && !st.track && l.rkind == LV_NONE;
+        if let (true, St::Split(_, b)) = (l.rkind != LV_NONE, nfa.st[i]) {
+            (l.nk, l.nb) = match bt_fixed(nfa, b, st.track) {
+                None => (NK_ASK, 0),
+                Some(v) if v.is_empty() => (NK_NONE, 0),
+                Some(v) if v.len() == 1 => (NK_ONE, v[0]),
+                Some(_) => (NK_MORE, 0),
+            };
         }
     }
 }

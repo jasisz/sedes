@@ -7,6 +7,10 @@ n, seed, sedes = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 gsed = sys.argv[4] if len(sys.argv) > 4 else '/opt/homebrew/bin/gsed'
 rnd = random.Random(seed); pick = rnd.choice
 ENV = dict(os.environ, LC_ALL='C')
+# LINES: the most lines of an input (6; more, and one regex is asked many times in a process)
+LINES = int(os.environ.get('LINES', '6'))
+# TMO: seconds a run may take (10; the debug build with its second search needs more on long inputs)
+TMO = int(os.environ.get('TMO', '10'))
 def atom(): return pick(['a', 'b', '-', ';', 'ab', '.', '[ab]', '[^;]', 'a*', '.*', '[ab]*', '-*', ';*', 'b\\{1,2\\}'])
 def seq(k): return ''.join(atom() for _ in range(rnd.randint(0, k)))
 def grp(): return '\\(' + pick(['.*', '[ab]*', 'a*', '[^;]*', 'a', 'ab*', '.', '..*', '[ab-]*']) + '\\)'
@@ -28,7 +32,7 @@ def subj():
     return ''.join(pick('aaabb-;;  \n') for _ in range(rnd.randint(0, k)))
 def run(b, args, inp):
     try:
-        p = subprocess.run([b] + args, input=inp, env=ENV, capture_output=True, timeout=10)
+        p = subprocess.run([b] + args, input=inp, env=ENV, capture_output=True, timeout=TMO)
         return (p.returncode, p.stdout, p.stderr)
     except subprocess.TimeoutExpired:
         return ('timeout', b'', b'')
@@ -37,7 +41,7 @@ for i in range(n):
     r = regex()
     cmd = pick(['s/%s/<&>/', 's/%s/[\\1]/g', '/%s/!d', 's/%s/<\\1|\\2>/', 's/%s/X/2', ':a;N;$!ba;s/%s/<\\1>/', '$!N;/%s/P;D'])
     args = [cmd % r]
-    inp = '\n'.join(subj() for _ in range(rnd.randint(1, 6))).encode() + b'\n'
+    inp = '\n'.join(subj() for _ in range(rnd.randint(1, LINES))).encode() + b'\n'
     a = run(gsed, args, inp)
     if a[0] == 'timeout': gto += 1; continue
     b = run(sedes, args, inp)
