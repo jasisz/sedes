@@ -1,9 +1,14 @@
 [package]
-name = "sedes"
-version = "0.1.0"
+name = "sedes-sed"
+version = "0.3.0"
 edition = "2021"
 description = "A fast sed: output byte-identical to GNU sed 4.10 (C locale), or a loud refusal"
 license = "MIT"
+repository = "https://github.com/jasisz/sedes"
+readme = "README.md"
+keywords = ["sed", "regex", "text", "stream-editor", "posix"]
+categories = ["command-line-utilities", "text-processing"]
+include = ["src/**/*.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "DESIGN.md", "assets/*.svg"]
 
 [[bin]]
 name = "sedes"

@@ -31,6 +31,8 @@ Along the way the fuzzer found bugs in GNU sed, in the regex engine gnulib share
 ## Build
 
 ```sh
+cargo install sedes-sed        # the binary is called sedes
+# or, from a clone:
 cargo build --release
 ./target/release/sedes -n 's/a\(b*\)c/\1/p' file
 ```

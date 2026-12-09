@@ -43,8 +43,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "sedes"
-version = "0.1.0"
+name = "sedes-sed"
+version = "0.3.0"
 dependencies = [
  "memchr",
  "mimalloc",
