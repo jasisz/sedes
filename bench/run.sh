@@ -24,6 +24,7 @@ one "anchored s"            's/^[0-9]*: //'
 one "groups"                -E 's/^([0-9]+): ([a-z]+) ([a-z]+)/\3 \2 \1/'
 one "alternation of words"  -E 's/\b(the|and|end|for|with)\b/<&>/g'
 one "back-reference"        -E 's/([a-z])\1/<&>/g'
+one "back-reference, a word" -E 's/([a-z]+) \1/<&>/g'
 one "address regex, rare"   -n '/zzz/p'
 one "address regex, .*"     -n '/a.*b.*c.*d/p'
 one "hold space join"       -n 'H;${x;s/\n/,/g;p}'
@@ -41,3 +42,11 @@ one "long fields: swap two"   -E 's/^([^;]*);([^;]*);/\2;\1;/'
 one "long fields: the third"  -n 's/^[^;]*;[^;]*;\([^;]*\);.*/\1/p'
 one "long fields: search"     -n '/;[^;]*zab[^;]*;[^;]*$/p'
 one "long fields: s///g"      's/;[a-z]*/|/g'
+# a regex that is one sequence of bytes, sets and repetitions of a set: anchored with groups, and greedy to `$`
+one "long fields: three groups" 's/^\([^;]*\);\([^;]*\);\([^;]*\);.*$/\3|\1|\2/'
+one "long fields: the last two" 's/^\(.*\);\([^;]*\);\(.*\)$/\2/'
+# 4k lines of 200 to 400 records `{k text}` of six kinds, ~6 MB: `s///g` with a match every few bytes
+awk 'BEGIN{srand(5); for(i=0;i<4000;i++){s=""; n=200+int(rand()*200); for(j=0;j<n;j++){r=rand(); k=substr("vxTtab",1+int(rand()*6),1); w=""; l=int(rand()*24); for(q=0;q<l;q++) w=w sprintf("%c",97+int(rand()*26)); s=s "{" k " " w "}" ((r<0.05)?"; ":"")}; print s}}' > "$T/recs"
+IN="$T/recs"
+one "records: s///g"          's/{[vxT] [^}]*}//g'
+one "records: s///g, groups"  's/{\([vxT]\) \([^}]*\)}/\2=\1;/g'

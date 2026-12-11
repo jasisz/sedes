@@ -30,3 +30,5 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 prof = []
 # mimalloc as the allocator (the default build has the one dependency, memchr)
 mi = ["dep:mimalloc"]
+# instructions by part of a command, read from the thread's counters (a measuring build)
+icnt = []

@@ -38,6 +38,8 @@ static GLOBAL: count::Counting = count::Counting;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod exec;
+#[cfg(feature = "icnt")]
+mod icnt;
 mod regex;
 mod runs;
 mod script;
@@ -272,6 +274,10 @@ fn real_main() -> i32 {
     #[cfg(feature = "prof")]
     runs.report(&sc.engines);
     #[cfg(feature = "prof")]
+    if unsafe { exec::CMD_ON } {
+        cmd_report(&sc, t1);
+    }
+    #[cfg(feature = "prof")]
     {
         eprintln!("runs: {} unions scanned, {} without a match, {} members passed", runs_prof[0], runs_prof[1], runs_prof[2]);
         unsafe {
@@ -362,4 +368,93 @@ fn main() {
     let t = std::thread::Builder::new().stack_size(1 << 30).spawn(real_main).unwrap();
     let code = t.join().unwrap_or(4);
     std::process::exit(code);
+}
+
+/// profile, per command (`SEDES_CMDS` set; `SEDES_CMDS=N`: the N heaviest
+/// commands, 40 if no number): where the time of the run went, by command
+/// of the script, by kind of command and by label (the commands from a
+/// `:label` to the next one, as a rule of a script is written), each split
+/// into the chain of `runs` that starts at it, the address, and the
+/// command; of the command, its regex searches, and the loop of `s///g`
+/// (searches and replacements together); the rest of an `s` is building
+/// the replacement and moving the buffer, of other commands what they do.
+#[cfg(feature = "prof")]
+fn cmd_report(sc: &script::Script, t0: std::time::Instant) {
+    let p: &Vec<[u64; 8]> = unsafe { &*std::ptr::addr_of!(exec::CMD_PROF) };
+    let outside = unsafe { *std::ptr::addr_of!(exec::CMD_OUTSIDE) };
+    let top: usize = std::env::var("SEDES_CMDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+    // ticks to seconds: the run's wall time against its ticks
+    let wall = t0.elapsed().as_secs_f64();
+    let tick_s = {
+        let a = regex::Regex::prof_ticks();
+        let i = std::time::Instant::now();
+        while i.elapsed().as_micros() < 2000 {}
+        let b = regex::Regex::prof_ticks();
+        i.elapsed().as_secs_f64() / (b - a).max(1) as f64
+    };
+    let (src, spans) = &sc.src;
+    let text = |pc: usize| -> String {
+        let (a, b) = spans[pc];
+        let t = String::from_utf8_lossy(&src[a as usize..b as usize]).trim().trim_end_matches(';').trim_end().replace('\n', "\\n");
+        if t.len() > 110 { format!("{}...", &t[..t.char_indices().nth(107).map_or(t.len(), |x| x.0)]) } else { t }
+    };
+    let line = |pc: usize| src[..spans[pc].0 as usize].iter().filter(|&&c| c == b'\n').count() + 1;
+    let kind = |pc: usize| -> &'static str {
+        use script::Kind::*;
+        match &sc.cmds[pc].kind {
+            Block(_) => "{", EndBlock => "}", Label => ":", B(_) => "b", T(_) => "t", TT(_) => "T", A(_) => "a", I(_) => "i", C(_) => "c",
+            D => "d", DD => "D", Eq => "=", F => "F", G => "g", GG => "G", H => "h", HH => "H", L(_) => "l", N => "n", NN => "N",
+            P => "p", PP => "P", Q(_) => "q", QQ(_) => "Q", R(..) => "r", S(_) => "s", W(_) => "w", WW(_) => "W", X => "x", Y(_) => "y", Z => "z",
+        }
+    };
+    let tot = |q: &[u64; 8]| q[2] + q[3] + q[4];
+    let all: u64 = p.iter().map(tot).sum::<u64>() + outside[0] + outside[1];
+    let sec = |t: u64| t as f64 * tick_s;
+    let pct = |t: u64| 100.0 * t as f64 / all.max(1) as f64;
+    eprintln!("\nper command: {:.2} s in commands and around them ({:.2} s wall from the start of the run); reading lines {:.2} s, output at the end of a cycle {:.2} s", sec(all), wall, sec(outside[0]), sec(outside[1]));
+    eprintln!("columns: share, seconds; times asked, times run; seconds in: chain of runs, address, command = regex searches (calls) + s///g loop + the rest (replacement, copies, the command itself)");
+    let row = |name: String, q: &[u64; 8]| {
+        let rest = q[4].saturating_sub(q[5]).saturating_sub(q[6]);
+        eprintln!("{:6.2}% {:8.3} s  {:>11} {:>11}  chain {:7.3}  addr {:7.3}  cmd {:7.3} = search {:7.3} ({:>10}) + loop {:7.3} + rest {:7.3}  {}",
+            pct(tot(q)), sec(tot(q)), q[0], q[1], sec(q[2]), sec(q[3]), sec(q[4]), sec(q[5]), q[7], sec(q[6]), sec(rest), name);
+    };
+    let mut ix: Vec<usize> = (0..sc.cmds.len()).filter(|&i| tot(&p[i]) > 0 || p[i][0] > 0).collect();
+    ix.sort_by_key(|&i| std::cmp::Reverse(tot(&p[i])));
+    eprintln!("-- the {} heaviest commands (line: text)", top);
+    for &i in ix.iter().take(top) {
+        row(format!("{}: {}", line(i), text(i)), &p[i]);
+    }
+    let add = |a: &mut [u64; 8], q: &[u64; 8]| a.iter_mut().zip(q.iter()).for_each(|(x, y)| *x += y);
+    let mut by_kind: std::collections::BTreeMap<&str, [u64; 8]> = Default::default();
+    for i in 0..sc.cmds.len() {
+        add(by_kind.entry(kind(i)).or_default(), &p[i]);
+    }
+    let mut v: Vec<_> = by_kind.into_iter().collect();
+    v.sort_by_key(|(_, q)| std::cmp::Reverse(tot(q)));
+    eprintln!("-- by kind of command");
+    for (k, q) in &v {
+        row(format!("{}", k), q);
+    }
+    // by label: the commands from a label to the next
+    let mut by_label: Vec<(usize, [u64; 8], usize)> = Vec::new();
+    let mut cur = usize::MAX;
+    for i in 0..sc.cmds.len() {
+        if matches!(sc.cmds[i].kind, script::Kind::Label) || i == 0 {
+            by_label.push((i, [0; 8], 0));
+            cur = by_label.len() - 1;
+        }
+        if cur != usize::MAX {
+            add(&mut by_label[cur].1, &p[i]);
+            by_label[cur].2 += 1;
+        }
+    }
+    by_label.sort_by_key(|(_, q, _)| std::cmp::Reverse(tot(q)));
+    eprintln!("-- the {} heaviest labels (the commands from a label to the next; the first counts the times it was asked)", top);
+    for (i, q, n) in by_label.iter().take(top) {
+        let name = if matches!(sc.cmds[*i].kind, script::Kind::Label) { text(*i) } else { "(before the first label)".to_string() };
+        let mut q = *q;
+        q[0] = p[*i][0];
+        q[1] = p[*i][1];
+        row(format!("{}: {} ({} commands)", line(*i), name, n), &q);
+    }
 }

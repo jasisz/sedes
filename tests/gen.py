@@ -11,6 +11,18 @@ R = "{v a|first}\n{v -b|second one}\n{v --ab|third}\n{v ab-|}\n{v |empty key}\n"
 L = "end\nxend\nthe end\nen\nd\nan end of it, and the end\nendendend\nabcdefgh\nabcdefghi\nxabcdefghijx\nabcdefg\n\nabcdefghabcdefghi\n"
 Z = "".join(l + "\n" for i in range(60) for l in [["ab-ab", "ab-ac", "aabaa", "aabbba", "xxyxx", "xxyyxxyy", "q", "", "aa", "abcabc-abcabc and more", "zz-zz", "xyx"][(i * 7 + i // 5) % 12]] * (1 + i % 3))
 M = "".join("-%d-%d-7-%d |" % (i, 99 - i, i * 3) + " rest " + "".join("{v -%d=e%d -%d }" % (j, j, (j * 5) % 40) for j in range(0, 60, 1 + i % 4)) + "\n" for i in range(12))
+D = "".join(l + "\n" for l in ["aa", "a", "", "ab", "abxab", "abcdefghijklmnopqrstuvwxyzz", "zzabcdefghijklmnopqrstuvwxy", "abcdefgg hijklmnop", "xabcab abxab acaa bcb", "abba noon xyyx abab", "aaaa bbbbb cc", "the quick brown fox", "abcdefgh\tijklmno pp", "abcabc", "0123456701234567", "abc", "abc", "xyzzy abccba deed", "qq", "q q", "a-zz-a  x"] * 2)
+W = "".join(l + "\n" for l in [
+ "the quick brown fox jumps over the lazy dog and the the dog sleeps on on the mat while a fox fox runs",
+ "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon",
+ "abc abd abe abf abg abh abi abj abk abl abm abn abo abp abq abr abs abt abu abv abw abx aby abz abz abz end",
+ "one two three four five six seven eight nine ten eleven twelve twelve thirteen fourteen fifteen sixteen sixteen",
+ "xaxbxcxdxexfxgxhxixjxkxlxmxnxoxpxqxrxsxtxuxvxwxyxzx  axa bxb cxc dxd exe fxf",
+ "", "a", "aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa aa",
+ "word, word word,word  word wordy word", "no repeats here at all just many different words in a fairly long line of text indeed yes",
+ "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzy",
+ "bcbca bcabcx qq  aabcbcrr s", "tail of the line ends with a pair pair"] * 2)
+Q = "a{v 1}{x 22}b{T }c{t no}{v unterminated\n{v 1}{{v 2}\n\n{v }{x }{T }\n{{{v a}}}{x\n"
 C = [
  # captures: the gnulib model (DESIGN.md section 2)
  (['-E', r's/^((a|aa)){1,2}$/[\1|\2]/'], "aaa\n"),
@@ -94,9 +106,45 @@ c/'], "a\n"),
  (['-n', '/^\\([a-z]*\\)-\\1$/p'], Z), (['s/^\\(a*\\)b*\\1$/<\\1>/'], Z), (['-n', '/^\\(.*\\)-\\1/p;/^\\(.\\)\\1/p'], Z),
  ([':m\ns/^[^-|]*//\nt n\n:n\n/^|/b\ns/^-\\([0-9][0-9]*\\)\\([^0-9][^|]*|\\)\\(.*\\){v -\\1=\\([^}]*\\)}/\\4 \\2a\\3{K -\\1=\\4}/\nt m\ns/^-\\([^|]*|\\)/\\1a/\nt m'], M),
  (['-E', '-n', 's/^(x+)(y*)\\1\\2?$/[\\1,\\2]/p'], Z), (['$!N;/^\\(.*\\)\\n\\1$/!P;D'], Z),
+ # a back-reference at a fixed distance from its group: the bytes twice, eight places at a time and at the ends
+ (['s/\\(.\\)\\1/<&>/g'], D), (['-E', 's/([a-z])\\1/<&>/g'], D), (['s/\\(ab\\)x\\1/[&]/g'], D), (['s/x\\(..\\).\\1/[&]/'], D),
+ (['s/[a-z]*\\(.\\)\\1/{&}/'], D), (['-E', 's/(a|b)c\\1/#/g'], D), (['-n', '/\\(.\\)\\(.\\)\\2\\1/p'], D), (['s/\\(.\\)\\(.\\)\\2\\1/<\\1\\2>/2'], D),
+ (['-n', '$!N;/\\(...\\)\\n\\1/p;D'], D), (['s/\\([^a]\\)[b-z]\\{2\\}\\1$/!/'], D), (['-E', 's/(.)\\1(.)\\2/<\\1\\2>/g'], D), (['s/\\(.\\)\\1\\1\\1/4/g'], D),
+ # a back-reference searched for from many places of one buffer: the pass for all starts, with and without the longest end
+ (['s/\\([a-z][a-z]*\\) \\1/<&>/g'], W), (['-E', 's/([a-z]+) \\1/<&>/3'], W), (['-n', '/\\(...\\).*\\1/p'], W), (['s/\\([a-z]*\\)x\\1/<&>/g'], W),
+ (['-E', 's/([a-z]+)[ ,]+\\1\\b/<&>/g'], W), (['-n', '/\\([a-z]\\)[^ ]* \\1/p'], W), (['-n', '$!N;$!N;s/\\([a-z][a-z]*\\)\\n\\1/[&]/gp;D'], W), (['-E', 's/(a|bc)*(.)\\2/{&}/g'], W),
+ (['s/\\(.\\)\\1/<&>/g;s/\\([a-z]*\\) \\1 /(&)/g'], W), (['-E', 's/(.)\\1+$/#/;s/([a-z]+) \\1 \\1/3/g'], W),
  # errors
  (['s/a/b'], "a\n"), (['s/\\(a/b/'], "a\n"), (['-E', 's/a{2,1}/b/'], "a\n"), (['b nowhere'], "a\n"), (['}'], "a\n"), (['{p'], "a\n"),
  (['s/a/\\1/'], "a\n"), (['y/ab/c/'], "a\n"), (['3,1!'], "a\n"), (['k'], "a\n"), (['s/a/b/gg'], "a\n"), (['s/a/b/0'], "a\n"), (['0p'], "a\n"), (['p;p x'], "a\n"),
+ # a regex that is one sequence (seq.rs): `s///g` in one loop, with every flag, groups and `&`
+ ([r's/{[vxT] [^}]*}//g'], Q), ([r's/{[vxT] [^}]*}/<&>/g'], Q), ([r's/\({[vxT]\) \([^}]*\)}/<\2|\1>/2g'], Q),
+ ([r's/\({[vxT]\) \([^}]*\)}/<\2|\1>/3'], Q), (['-n', r's/{[vxT] [^}]*}/&&/gp'], Q), ([r's/{[vxT] [^}]*}/X/gw /dev/stdout'], Q),
+ ([r's/{[vxT] [^}]*}//g;ta;s/$/ none/;:a'], Q), ([r's/{[vxT] [^}]*}//g;s//Z/'], Q), ([r's/a[0-9]*b/X/gp'], "a1ba22baab a123 ab a9\naaaaaaaaab\n"),
+ ([r's/a\([0-9]*\)/[\1]/g'], "a1ba22baab a123 ab a9\na\n"), ([r's/{[^}]*/<&>/g'], Q), ([r's/aaab/X/g;s/aa[bc]/Y/g'], "aaaaaaaaaaaaaaaaaaaaaab aac\n"),
+ ([r's/{v [^}]*}x/<&>/g'], "{v a}{v b}x{v c}y{v d\n{v 1}x{v 2}x\n"), (['-z', r's/{[vxT] [^}]*}/\n/g'], Q), ([r's/{[VXT] [^}]*}/#/Ig'], Q),
+ (['H;$!d;x;s/\\n{[vxT] [^}]*}/<&>/g'], Q), (['$!N;s/{[vxT] [^}]*}//g;P;D'], Q),
+ # an anchored sequence, decided or greedy: tried before the automaton, in every mode, also on a buffer that grows
+ ([r's/^\(a*\)\([^,]*,\)\n*\(.*\)$/[\1][\2][\3]/'], "aaab,c,\naaa\n,x\n"), ([r's/^\(a*\)\([^,]*\),\(.*\)$/[\1][\2][\3]/'], "aaab,c,d\naaa\n,x\n"),
+ ([r's/^\(a*\)\([a-c]*\)c\(.*\)$/[\1][\2][\3]/'], "aaabcbcx\naaa\nc\n"),
+ (['N;N;N;N;' + r's/^\(a*\)\([^B]*\)\n\([^B]*\)\n[^B]*\n\({U [^}]*}[^~]*@\)\([0-9]*\)\(~.*\)$/[\1][\2][\3][\4][\5][\6]/'], "aaxa\nq\nr\nt\n{U x}@@12~zz~@\nB\n"),
+ (['N;N;N;N;N;' + r's/^\([0-9x]*\)\n[0-9]*:a*\n\([^B]*\nB[^B]*\n{U [^}]*}\)\(.*\)$/\2{g \1}\3/'], "12x\n34:aa\nfoo\nbar\nB..\n{U q}rest\n"),
+ (['-n', r'/^[^;]*;[^;]*;x/p'], "a;b;x\na;b;y\n;;x\nab\n"), ([':a;N;/^[^;]*;[^;]*;x$/!ba;s/\\n/+/g'], "a;\nb\n;\nx\nq\n"),
+ ([r's/^[a-c]*c[^d]*d.*c$/<&>/'], "abcabcddc\nabd\ncdc\nccddcc x\n"), ([r's/^\(.*\),\(.*\),\(.*\)$/\3|\2|\1/'], "a,b,c,d\na,b\n,,\n"),
+ # a sequence with a literal start: the places its start stands at, one after the other
+ (['-n', r's/~ab|\([^|;]*\)|\([^;]*\);/[\1|\2]/p'], "x~ab|1|2;y\n~ab|~ab|q|r;\n~ab|no\n~ab~ab|;|\n"), ([r's/ab[0-9][0-9]*x/<&>/'], "ab ab1 ab12y ab123x ab4x\nabab7x\n"),
+ (['-n', r'/ab[^x]*x[^y]*y$/p'], "abxy\nab..x..y.\nababxy\nab\n"), ([r's/, [a-z]*end/<&>/'], "a, b, cend, end\n, , , \n, end, xend\n"),
+ # an address that the regex of its `s` implies is not asked (and is, where an empty regex reads the last one)
+ ([r'/^\(a*\)b.*c/s/^\(a*\)b\1c/<&>/'], "aabaac\nabc\nabac\nbc\naabac\n"), ([r'/^\(a*\)b.*c/s/^\(a*\)b\1c/<&>/;s//Z/'], "aabaac\nabc\nabac\nbc\naabac\n"),
+ ([r'/x[ab]*y/s/x[a]*y/<&>/g;s/a/A/'], "xaay xby xy\nxb\n"), ([r'/-\([0-9]*\) .*{v -.*|/s/-\([0-9]*\) .*{v -\1|/<&>/'], "-12 q {v -1|}{v -12|x}\n-3 {v -4|}\n"),
+ # the address is asked while it says no, not asked after it has said yes, over runs of lines of both kinds
+ ([r'/^-\([0-9]*\) .*|/s/^-\([0-9]*\) \(.*\){v -\1|/<\2>/'], ("q {v -1|}\n" * 70 + "-12 q {v -1|}{v -12|x}\n" * 140 + "-3 {v -4|}\n" * 3 + "-5 {v -5|\n") * 2),
+ ([r'/a[0-9]*b/s/a[0-9]b/X/g;s//Y/'], "a1b a22b ab\n" * 3), ([r'$!N;/x[ab]*y/s/x[a]*y/<&>/g;P;D'], "xaay\nxby xy\n" * 40 + "q\n" * 80 + "xy\n" * 70),
+ # a sequence that gives up: places that begin like a match and are none, many to a byte passed, then matches;
+ # the automaton goes on from where the sequence stood, and the sequence is tried again later
+ ([r's/aaaaaa[bc]/X/g'], ("a" * 300 + "b aaaaaac " + "a" * 90 + "\n") * 6 + "aaaaaab\n" * 40), ([r's/ [a-z]*,/<&>/g'], ("x q, " + "ab cd ef gh ij kl mn op qr st uv wx yz " * 6 + "zz, y\n") * 8 + " a, b, c,\n" * 30),
+ ([r's/a[a-z][a-z]b/<&>/2g'], ("aaaaaaaaaaaaaaaaaaaaaaaaaaab aqqb " * 9 + "\n") * 5), (['-n', r'/ [a-z]* [a-z]*;/p'], (" ab cd ef gh ij kl mn op" * 12 + "\n") * 4 + " a b;\n" + (" ab cd" * 40 + "\n") * 3 + "x y z;\n"),
+ ([r's/\(a\)\([a-z]\)\([a-z]\)b/\3\2\1/g;s/{[vx] [^}]*}/&&/3'], ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaab{v 1}{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{x 2}{v 3}{x 4}\n") * 7),
 ]
 def hx(b): return b.hex() if b else '-'
 out = []

@@ -8,3 +8,4 @@ gnu-suite/out.*
 local-data
 target-pgo
 target-mi
+target-cnt

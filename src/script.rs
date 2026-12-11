@@ -43,6 +43,13 @@ pub struct Subst {
     pub print: bool,
     pub numb: u64,
     pub outf: Option<usize>,
+    /// whether the matches after the first go through the loop for
+    /// sequences (`Exec::subst_fused`): 0 not looked at, 1 yes, 2 no
+    pub fuse: u8,
+    /// (of an `s` whose address its regex implies, while that address is
+    /// asked every time: `Exec::implied`) one more than the times it has
+    /// said yes; 0 otherwise
+    pub asked: u8,
 }
 
 pub enum Kind {
@@ -83,6 +90,10 @@ pub struct Cmd {
     pub a1: Option<Addr>,
     pub a2: Option<Addr>,
     pub bang: bool,
+    /// the address is a regex that the regex of the command, an `s`,
+    /// implies, and nobody reads the "last regex" it would leave: it
+    /// need not be asked (`Exec::implied`)
+    pub implied: bool,
     pub kind: Kind,
 }
 
@@ -93,12 +104,24 @@ pub struct Site {
     pub no_sub: bool,
 }
 
+impl Script {
+    /// (icnt) the text of every engine, by its index, and its flags (M, I)
+    #[cfg(feature = "icnt")]
+    pub fn engine_texts(&self) -> Vec<(usize, Vec<u8>, bool, bool)> {
+        self.texts.clone()
+    }
+}
 pub struct Script {
+    /// profile: the text of the script, and where each command stands in it
+    #[cfg(feature = "prof")]
+    pub src: (Vec<u8>, Vec<(u32, u32)>),
     pub cmds: Vec<Cmd>,
     pub sites: Vec<Site>,
     pub engines: Vec<Regex>,
     pub wfiles: Vec<Vec<u8>>,
     pub quiet: bool,
+    #[cfg(feature = "icnt")]
+    texts: Vec<(usize, Vec<u8>, bool, bool)>,
 }
 
 pub struct Opts {
@@ -362,11 +385,15 @@ pub struct Parser {
     labels: Vec<(Vec<u8>, usize)>,
     jumps: Vec<Jump>,
     empty_with_groups: bool,
+    #[cfg(feature = "prof")]
+    src: (Vec<u8>, Vec<(u32, u32)>),
 }
 
 impl Parser {
     pub fn new(opts: Opts) -> Parser {
         Parser {
+            #[cfg(feature = "prof")]
+            src: Default::default(),
             opts,
             cmds: Vec::new(),
             sites: Vec::new(),
@@ -591,6 +618,10 @@ impl Parser {
         }
         // a chunk that ends inside an s or y command is an error in GNU sed
         // too, because the joining newline ends it the same way
+        #[cfg(feature = "prof")]
+        {
+            self.src.0 = all.clone();
+        }
         let mut r = Rd { d: &all, p: 0 };
         self.program(&mut r)?;
         Ok(quiet)
@@ -608,6 +639,8 @@ impl Parser {
             if ch == EOF {
                 break;
             }
+            #[cfg(feature = "prof")]
+            let start = r.p - 1;
             let mut a1 = None;
             let mut a2 = None;
             if let Some(a) = self.compile_address(r, ch)? {
@@ -772,7 +805,7 @@ impl Parser {
                     let Some(b) = r.match_slash(slash, true) else { return bad("unterminated 's' command") };
                     let Some(b2) = r.match_slash(slash, false) else { return bad("unterminated 's' command") };
                     let (rep, max_id) = self.setup_replacement(&b2)?;
-                    let mut s = Subst { site: 0, rep, max_id, global: false, print: false, numb: 0, outf: None };
+                    let mut s = Subst { site: 0, rep, max_id, global: false, print: false, numb: 0, outf: None, fuse: 0, asked: 0 };
                     let (mut icase, mut newline) = (false, false);
                     loop {
                         let ch = r.in_nonblank();
@@ -845,7 +878,9 @@ impl Parser {
                 }
                 c => return Err(Bad(format!("unknown command: '{}'", c as char))),
             };
-            self.cmds.push(Cmd { a1, a2, bang, kind });
+            self.cmds.push(Cmd { a1, a2, bang, implied: false, kind });
+            #[cfg(feature = "prof")]
+            self.src.1.push((start as u32, std::cmp::min(r.p, r.d.len()) as u32));
         }
         Ok(())
     }
@@ -874,8 +909,105 @@ impl Parser {
         if self.empty_with_groups && self.engines.iter().zip(self.nullable.iter()).any(|(e, n)| *n && e.nsub > 0) {
             return refuse("s//../ with groups in a script that has a regex whose repetition can match the empty string");
         }
-        Ok(Script { cmds: self.cmds, sites: self.sites, engines: self.engines, wfiles: self.wfiles, quiet })
+        // An address that the regex of its own `s` implies need not be
+        // asked: where the `s` matches the address would have, and where
+        // the `s` does not match the command does nothing either way.
+        // What the address leaves behind besides is the "last regex",
+        // which an empty regex reads: so only where no empty regex can be
+        // come to from the command before another regex has been asked
+        // (`last_unread`).  Whether it is asked all the same is the
+        // interpreter's to say, by what asking has told (`Exec::implied`).
+        if !no_implied() {
+            let any_empty = self.sites.iter().any(|s| s.engine.is_none());
+            for pc in 0..self.cmds.len() {
+                let c = &self.cmds[pc];
+                if c.bang || c.a2.is_some() {
+                    continue;
+                }
+                if let (Some(Addr::Regex(a)), Kind::S(sub)) = (&c.a1, &c.kind) {
+                    let (ea, es) = match (self.sites[*a].engine, self.sites[sub.site].engine) {
+                        (Some(x), Some(y)) => (x, y),
+                        _ => continue,
+                    };
+                    if (ea == es || self.engines[es].implies(&self.engines[ea])) && (!any_empty || last_unread(&self.cmds, &self.sites, pc + 1)) {
+                        self.cmds[pc].implied = true;
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "icnt")]
+        let texts = {
+            let mut v: Vec<_> = self.engine_map.iter().map(|(k, &i)| (i, k.0.clone(), k.1, k.2)).collect();
+            v.sort();
+            v
+        };
+        Ok(Script {
+            #[cfg(feature = "icnt")]
+            texts,
+            #[cfg(feature = "prof")]
+            src: self.src,
+            cmds: self.cmds, sites: self.sites, engines: self.engines, wfiles: self.wfiles, quiet })
     }
+}
+
+/// Is the "last regex" as it stands when execution comes to `from` read by
+/// nobody: on every way from there, is a regex that is not empty asked
+/// before an empty one is met?  The ways are followed command by command
+/// (both sides of every jump and block; from any other command to the next
+/// and to the first of the script, where a new cycle or a `D` begins), to
+/// the first command that always asks a regex of its own.  A command
+/// that asks one only sometimes (a range, an `s` behind a line number) is
+/// passed as if it asked none.  false also when the ways are too many.
+fn last_unread(cmds: &[Cmd], sites: &[Site], from: usize) -> bool {
+    let n = cmds.len();
+    let empty = |s: usize| sites[s].engine.is_none();
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![if from >= n { 0 } else { from }];
+    while let Some(pc) = todo.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        if seen.len() > LAST_WAYS {
+            return false;
+        }
+        let c = &cmds[pc];
+        let addr = |a: &Option<Addr>| match a {
+            Some(Addr::Regex(s)) => Some(*s),
+            _ => None,
+        };
+        if let (Some(s), None) = (addr(&c.a1), &c.a2) {
+            if empty(s) {
+                return false;
+            }
+            continue;
+        }
+        if addr(&c.a1).map_or(false, empty) || addr(&c.a2).map_or(false, empty) {
+            return false;
+        }
+        if let Kind::S(sub) = &c.kind {
+            if empty(sub.site) {
+                return false;
+            }
+            if c.a1.is_none() {
+                continue;
+            }
+        }
+        let next = if pc + 1 >= n { 0 } else { pc + 1 };
+        todo.push(next);
+        match &c.kind {
+            Kind::Block(j) | Kind::B(j) | Kind::T(j) | Kind::TT(j) => todo.push(if *j >= n { 0 } else { *j }),
+            Kind::EndBlock | Kind::Label => {}
+            _ => todo.push(0),
+        }
+    }
+    true
+}
+/// The commands `last_unread` looks at before it says "not known".
+const LAST_WAYS: usize = 4096;
+
+/// (a debug or measuring run: SEDES_IMPLIED=0 keeps every address)
+fn no_implied() -> bool {
+    std::env::var("SEDES_IMPLIED").map_or(false, |v| v == "0")
 }
 
 /// profile: time by part of the parse (regexes compiled, of that parsed)

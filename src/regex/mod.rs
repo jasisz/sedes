@@ -3,8 +3,10 @@
 //! groups from the first path in priority order over exactly that span.
 
 pub mod dfa;
+pub mod find;
 pub mod nfa;
 pub mod parse;
+pub mod seq;
 
 use dfa::{Back, Fwd, Skip, STRETCH, BORN, FLAGS, M, M_FRESH, M_LOST, NEXT, SHIFT, SPECIAL, UNK};
 use nfa::*;
@@ -24,6 +26,54 @@ pub enum Mode {
     Caps,
 }
 
+/// In which modes a sequence is tried before the automaton: bits 0 to 2
+/// an anchored one or one that ends in `$`, by `Mode`; bits 4 to 6 one
+/// with a literal start
+/// (SEDES_SEQ in the environment of a debug or measuring run says
+/// otherwise).
+const SEQ_MODES: u8 = 0xf7;
+/// (in `Regex::seq_modes`: the sequence of bits 0 to 2 is anchored)
+const SEQ_ANCHORED: u8 = 8;
+fn seq_modes() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SEDES_SEQ").ok().and_then(|v| v.parse::<u8>().ok()).map_or(SEQ_MODES, |v| v & 0xf7))
+}
+/// (the same for the loop of `s///g`: bit 3)
+pub fn seq_fuse() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("SEDES_SEQ").ok().and_then(|v| v.parse::<u8>().ok()).map_or(true, |v| v & 8 != 0))
+}
+/// A sequence that is not anchored gives up when the bytes it has read at
+/// places that were no match (past the literal start, which the search
+/// for the place compared) are more than this many for a byte of the
+/// buffer passed (as a fraction), and this many besides.
+pub const SEQ_DEBT: (usize, usize) = (1, 1);
+pub const SEQ_SLACK: usize = 64;
+/// What it costs to go to the next place and begin there, in bytes read:
+/// added for every place that was no match.  (Places that begin like a
+/// match every few bytes are cheaper to the automaton, which does not
+/// begin anew.)
+pub const SEQ_CAND: usize = 2;
+
+#[cfg(feature = "icnt")]
+macro_rules! icr {
+    ($c:expr, $e:expr) => {{
+        if unsafe { crate::icnt::ON } {
+            let a = crate::icnt::mark();
+            let r = $e;
+            crate::icnt::sub($c, a, crate::icnt::mark());
+            r
+        } else {
+            $e
+        }
+    }};
+}
+#[cfg(not(feature = "icnt"))]
+macro_rules! icr {
+    ($c:expr, $e:expr) => {
+        $e
+    };
+}
 /// A regex as the script holds it: the automata are built at the first use.
 #[repr(C)]
 pub struct Regex {
@@ -48,7 +98,20 @@ pub struct Regex {
     en_epoch: u64,
     /// the tree has an assertion (the unions of `runs` ask at the start)
     asserts: bool,
+    /// the regex is an anchored sequence (`seq`), which is tried before
+    /// the automaton in the modes of this mask (bit: `Mode`)
+    seq_modes: u8,
+    /// whether the regex is a sequence has been looked at
+    seq_looked: bool,
+    multiline: bool,
+    icase: bool,
+    has_backref: bool,
+    /// a union made by `union`: nobody asks for its tree again
+    made: bool,
     eng: Option<Box<Engine>>,
+    /// the regex as one sequence, if it is one (`seq.rs`); the bytes for
+    /// it are those of the four flags above, which stood at the end
+    seq: Option<Box<seq::Seq>>,
     /// a text that every match holds past its literal start (`Inner`)
     inner: Option<Box<Inner>>,
     #[cfg(feature = "prof")]
@@ -57,11 +120,6 @@ pub struct Regex {
     pub prof_bytes: u64,
     pub nsub: usize,
     ast: parse::Ast,
-    multiline: bool,
-    icase: bool,
-    has_backref: bool,
-    /// a union made by `union`: nobody asks for its tree again
-    made: bool,
 }
 
 impl Regex {
@@ -71,19 +129,162 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
+            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
     }
     #[inline]
     pub fn exec(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        self.exec_as::<false>(buf, from, mode, regs, occ)
+    }
+    /// The same for an address: yes or no from the start of the buffer,
+    /// the commonest call of all.  The search for a literal start and an
+    /// anchored sequence are in the caller, without a frame of their own.
+    /// `exec` (the searches of `s`) keeps them in frames of their own, as
+    /// before: there a bigger frame costs every call more than the frames
+    /// it saves (section 21).
+    #[inline(always)]
+    pub fn exec_addr(&mut self, buf: &[u8], regs: &mut Regs, occ: &mut Occ) -> bool {
+        self.exec_as::<true>(buf, 0, Mode::Bool, regs, occ)
+    }
+    #[inline(always)]
+    fn exec_as<const IN: bool>(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         if self.eng.is_none() {
             self.build();
         }
         if occ.grown {
-            return self.exec_grown(buf, from, mode, regs, occ);
+            return icr!(0, self.exec_grown(buf, from, mode, regs, occ));
         }
         if self.pre_len != 0 {
-            return self.exec_pre(buf, from, mode, regs, occ);
+            return if IN { self.exec_pre::<true>(buf, from, mode, regs, occ) } else { self.exec_pre_out(buf, from, mode, regs, occ) };
         }
+        if self.seq_modes >> mode as u8 & 1 != 0 {
+            return icr!(1, if IN { self.exec_seq(buf, from, mode, regs, occ) } else { self.exec_seq_out(buf, from, mode, regs, occ) });
+        }
+        icr!(6, self.exec_eng(buf, from, mode, regs, occ))
+    }
+    #[inline(never)]
+    fn exec_pre_out(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        self.exec_pre::<false>(buf, from, mode, regs, occ)
+    }
+    #[inline(never)]
+    fn exec_seq_out(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        self.exec_seq_slow(buf, from, mode, regs, occ)
+    }
+    /// Whether the sequence is not to be tried this time (it gave up, and
+    /// waits: one time less from now), or is not there (the loop of
+    /// `s///g` has it).
+    #[inline(always)]
+    pub fn seq_waits(&mut self) -> bool {
+        match self.seq.as_mut() {
+            Some(q) => {
+                let w = q.wait > 0;
+                q.wait -= w as u32;
+                w
+            }
+            None => true,
+        }
+    }
+    /// The same by the sequence that the regex is, where it has no literal
+    /// start to be looked for by (it is anchored, or ends in `$`); the
+    /// automaton where the sequence cannot tell.
+    #[inline(always)]
+    fn exec_seq(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        // (the commonest call, an anchored sequence that does not wait, goes
+        // straight to it: no frame of its own in between)
+        #[cfg(not(feature = "prof"))]
+        if self.seq_modes & SEQ_ANCHORED != 0 {
+            if let Some(s) = self.seq.as_mut() {
+                if s.wait == 0 {
+                    if from > 0 {
+                        return false;
+                    }
+                    if let Some(r) = s.exec_anchored(buf, mode as u8, regs) {
+                        #[cfg(debug_assertions)]
+                        self.seq_check(buf, from, mode, r, regs, occ);
+                        return r;
+                    }
+                    return self.exec_eng(buf, from, mode, regs, occ);
+                }
+            }
+        }
+        self.exec_seq_slow_out(buf, from, mode, regs, occ)
+    }
+    #[inline(never)]
+    fn exec_seq_slow_out(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        self.exec_seq_slow(buf, from, mode, regs, occ)
+    }
+    /// (debug) the answer of the sequence is the automaton's
+    #[cfg(debug_assertions)]
+    fn seq_check(&mut self, buf: &[u8], from: usize, mode: Mode, r: bool, regs: &Regs, occ: &mut Occ) {
+        let mut r0 = Regs::new();
+        let want = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, &mut r0, occ);
+        assert_eq!(want, r, "sequence: another answer");
+        if want && mode != Mode::Bool {
+            assert_eq!(r0, *regs, "sequence: another match");
+        }
+    }
+    #[inline(always)]
+    fn exec_seq_slow(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        // (it gave up, and waits: nothing of it is so much as set up)
+        if self.seq_waits() {
+            return self.exec_eng(buf, from, mode, regs, occ);
+        }
+        self.exec_seq_try(buf, from, mode, regs, occ)
+    }
+    #[inline(never)]
+    fn exec_seq_try(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        let anchored = self.seq_modes & SEQ_ANCHORED != 0;
+        if anchored && from > 0 {
+            return false;
+        }
+        // (taken out by the loop of `s///g`, whose debug build asks here: the automaton answers)
+        let s = match self.seq.as_mut() {
+            Some(s) => s,
+            None => return self.exec_eng(buf, from, mode, regs, occ),
+        };
+        {
+            #[cfg(feature = "prof")]
+            let t = unsafe { ticks() };
+            let r = if anchored { s.exec_anchored(buf, mode as u8, regs) } else { s.exec_from(buf, from, mode as u8, regs, occ) };
+            #[cfg(feature = "prof")]
+            if let Some(r) = r {
+                self.prof.0 += 1;
+                self.prof.1 += unsafe { ticks() } - t;
+                self.prof.2 += r as u64;
+                self.prof_bytes += (buf.len() - from) as u64;
+            }
+            if let Some(r) = r {
+                #[cfg(debug_assertions)]
+                {
+                    let mut r0 = Regs::new();
+                    let want = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, &mut r0, occ);
+                    assert_eq!(want, r, "sequence: another answer");
+                    if want && mode != Mode::Bool {
+                        assert_eq!(r0, *regs, "sequence: another match");
+                    }
+                }
+                return r;
+            }
+            if !anchored {
+                // (no match begins before the place the sequence came to: the automaton goes on from there)
+                let at = self.seq.as_ref().unwrap().resume;
+                #[cfg(debug_assertions)]
+                {
+                    let mut r0 = Regs::new();
+                    let want = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, &mut r0, occ);
+                    let got = self.exec_eng(buf, at, mode, regs, occ);
+                    assert_eq!(want, got, "sequence: going on changed the answer");
+                    if want && mode != Mode::Bool {
+                        let n = if mode == Mode::Span { 1 } else { r0.len() };
+                        assert_eq!(r0[..n], regs[..n], "sequence: going on changed the match");
+                    }
+                }
+                return self.exec_eng(buf, at, mode, regs, occ);
+            }
+        }
+        self.exec_eng(buf, from, mode, regs, occ)
+    }
+    #[inline(always)]
+    fn exec_eng(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         #[cfg(feature = "prof")]
         {
             let t = unsafe { ticks() };
@@ -98,12 +299,13 @@ impl Regex {
         self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, regs, occ)
     }
     /// The same for a regex with a literal start, which is looked for
-    /// first.  Nothing but that search is here: a miss, the commonest
-    /// answer, sets up no more than the search needs, and where a regex
-    /// without a literal start is called nothing of this is in the way.
-    #[inline(never)]
-    fn exec_pre(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
-        let at = self.starts(buf, from, self.pre_len as usize, occ);
+    /// first.  A miss, the commonest answer, sets up no more than the
+    /// search needs.  For an address (`IN`) it and what it calls on a hit
+    /// are in the caller; otherwise the hit is `exec_found_out`, a frame of
+    /// its own (section 21).
+    #[inline(always)]
+    fn exec_pre<const IN: bool>(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        let at = icr!(2, self.starts(buf, from, self.pre_len as usize, occ));
         if at == usize::MAX {
             #[cfg(feature = "prof")]
             {
@@ -111,12 +313,20 @@ impl Regex {
             }
             return false;
         }
+        if IN {
+            self.exec_found(buf, from, at, mode, regs, occ)
+        } else {
+            self.exec_found_out(buf, from, at, mode, regs, occ)
+        }
+    }
+    #[inline(never)]
+    fn exec_found_out(&mut self, buf: &[u8], from: usize, at: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         self.exec_found(buf, from, at, mode, regs, occ)
     }
     /// The same for a regex with a literal start, which first stands at
     /// `at`.  A regex that is nothing but that text has its match there:
     /// the leftmost place, and no other length.
-    #[inline(never)]
+    #[inline(always)]
     fn exec_found(&mut self, buf: &[u8], from: usize, at: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         let mut from = from;
         let mut at = at;
@@ -146,7 +356,7 @@ impl Regex {
                 if self.in_wait > 0 {
                     self.in_wait -= 1;
                 } else {
-                    let b = self.inner_stands(buf, from, at, occ);
+                    let b = icr!(3, self.inner_stands(buf, from, at, occ));
                     // (debug builds ask the automaton from the place given, too)
                     #[cfg(debug_assertions)]
                     if b == usize::MAX || b != from {
@@ -177,6 +387,17 @@ impl Regex {
                     }
                 }
             }
+            if self.seq_modes >> (4 + mode as u8) & 1 != 0 && !self.seq_waits() {
+                match icr!(4, self.exec_seq_at(buf, from, at, mode, regs, occ)) {
+                    Ok(r) => return r,
+                    // (no match begins before `b`, and the literal start stands there)
+                    Err(b) if b != usize::MAX => {
+                        from = b;
+                        at = b;
+                    }
+                    Err(_) => {}
+                }
+            }
             if !self.pre_whole {
                 at = usize::MAX;
             }
@@ -192,7 +413,88 @@ impl Regex {
             return r;
         }
         #[cfg(not(feature = "prof"))]
-        self.eng.as_mut().unwrap().exec(buf, from, at, mode, regs, occ)
+        icr!(5, self.eng.as_mut().unwrap().exec(buf, from, at, mode, regs, occ))
+    }
+    /// The same by the sequence that the regex is (decided, not anchored,
+    /// with a literal start that first stands at `at`): the places the
+    /// literal start stands at are tried one after the other.  None: the
+    /// sequence gave up (the places tried in vain cost more than the bytes
+    /// passed, as in the loop of `s///g`), and the automaton is to answer.
+    #[inline(always)]
+    fn exec_seq_at(&mut self, buf: &[u8], from: usize, at: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> Result<bool, usize> {
+        let k = self.pre_len as usize;
+        // (taken out by the loop of `s///g`, whose debug build asks here: the automaton answers)
+        let mut q = match self.seq.take() {
+            Some(q) => q,
+            None => return Err(usize::MAX),
+        };
+
+        #[cfg(feature = "prof")]
+        let t = unsafe { ticks() };
+        let caps = mode == Mode::Caps && q.has_groups();
+        if mode == Mode::Caps {
+            regs.clear();
+            regs.resize(self.nsub + 1, (-1, -1));
+        }
+        let mut cand = at;
+        let mut debt = q.owed();
+        let mut last = at;
+        let r = loop {
+            let tr = if caps { q.attempt::<true>(buf, cand, 0, regs) } else { q.attempt::<false>(buf, cand, k, regs) };
+            match tr {
+                seq::Tried::End(e) => {
+                    match mode {
+                        Mode::Bool => {}
+                        Mode::Span => {
+                            regs.clear();
+                            regs.push((cand as isize, e as isize));
+                        }
+                        Mode::Caps => regs[0] = (cand as isize, e as isize),
+                    }
+                    last = e;
+                    break Ok(true);
+                }
+                seq::Tried::Never => {
+                    last = buf.len();
+                    break Ok(false);
+                }
+                seq::Tried::No(i) => {
+                    // (the bytes of the literal start with the rest: the search for the next place reads them again)
+                    debt += (i + 1 + SEQ_CAND) as isize;
+                    let over = debt * SEQ_DEBT.1 as isize > ((cand - from) * SEQ_DEBT.0 + SEQ_SLACK) as isize;
+                    cand = self.starts(buf, cand + 1, k, occ);
+                    if cand == usize::MAX {
+                        last = buf.len();
+                        break Ok(false);
+                    }
+                    last = cand;
+                    if over {
+                        // (the automaton goes on from the next place: what was passed is not read again)
+                        break Err(cand);
+                    }
+                }
+                seq::Tried::Unknown => break Err(cand),
+            }
+        };
+        q.settle(debt, last - from, r.is_err());
+        self.seq = Some(q);
+        #[cfg(feature = "prof")]
+        if let Ok(r) = r {
+            self.prof.0 += 1;
+            self.prof.1 += unsafe { ticks() } - t;
+            self.prof.2 += r as u64;
+            self.prof_bytes += (buf.len() - from) as u64;
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(r) = r {
+            let mut r0 = Regs::new();
+            let want = self.eng.as_mut().unwrap().exec(buf, from, usize::MAX, mode, &mut r0, occ);
+            assert_eq!(want, r, "sequence (literal start): another answer");
+            if want && mode != Mode::Bool {
+                assert_eq!(r0, *regs, "sequence (literal start): another match");
+            }
+        }
+        r
     }
     /// Does the text that every match holds stand anywhere from `at` (the
     /// first place of the literal start) on: usize::MAX if not, and no
@@ -262,6 +564,52 @@ impl Regex {
         let k = self.pre_len as usize;
         let mut at = usize::MAX;
         let ep = occ.epoch();
+        if self.seq_modes & SEQ_ANCHORED != 0 && self.seq_modes >> mode as u8 & 1 != 0 && self.en_epoch != ep {
+            // An anchored sequence, and the automaton has no search of this
+            // epoch to go on from.  The sequence reads the buffer from its
+            // start each time, the automaton only what was added: so the
+            // sequence is asked once an epoch, and after its "no" the
+            // automaton makes the searches of this epoch.
+            if from > 0 {
+                return false;
+            }
+            let s = self.seq.as_mut().unwrap();
+            if s.missed != ep {
+                if s.wait > 0 {
+                    s.wait -= 1;
+                } else {
+                    #[cfg(feature = "prof")]
+                    let t = unsafe { ticks() };
+                    let r = s.exec_anchored(buf, mode as u8, regs);
+                    if let Some(r) = r {
+                        #[cfg(feature = "prof")]
+                        {
+                            self.prof.0 += 1;
+                            self.prof.1 += unsafe { ticks() } - t;
+                            self.prof.2 += r as u64;
+                            self.prof_bytes += buf.len() as u64;
+                        }
+                        #[cfg(debug_assertions)]
+                        {
+                            let mut r0 = Regs::new();
+                            let e = self.eng.as_mut().unwrap();
+                            let keep = e.keep;
+                            e.keep = false;
+                            let want = e.exec(buf, 0, usize::MAX, mode, &mut r0, occ);
+                            e.keep = keep;
+                            assert_eq!(want, r, "sequence (grown): another answer");
+                            if want && mode != Mode::Bool {
+                                assert_eq!(r0, *regs, "sequence (grown): another match");
+                            }
+                        }
+                        if !r {
+                            self.seq.as_mut().unwrap().missed = ep;
+                        }
+                        return r;
+                    }
+                }
+            }
+        }
         if self.en_epoch == ep {
             // (the automaton goes on from where it stood, if this is the same search)
         } else if k != 0 {
@@ -362,6 +710,12 @@ impl Regex {
         match &self.eng { Some(e) => e.wf, None => [0; 8] }
     }
     /// (profile) 0 unanchored, 1 only at offset 0, 2 with a back-reference
+    /// (icnt) the way `exec` will take: 0 grown, 1 literal start, 2 sequence, 3 the engine; +4 with back-references
+    #[cfg(feature = "icnt")]
+    pub fn path(&self, mode: Mode, occ: &Occ) -> u8 {
+        let p = if occ.grown { 0 } else if self.pre_len != 0 { 1 } else if self.seq_modes >> mode as u8 & 1 != 0 { 2 } else { 3 };
+        p + 4 * self.has_backref as u8
+    }
     #[cfg(feature = "prof")]
     pub fn kind(&self) -> u8 {
         if self.has_backref { 2 } else if self.eng.as_ref().map_or(false, |e| e.nfa.only_at_zero) { 1 } else { 0 }
@@ -391,7 +745,7 @@ impl Regex {
                 rf.set_literal(lit);
             }
             let rb = Back::new(&rn);
-            Some(Box::new(Engine { nsub: self.nsub, has_backref: false, fwd: rf, back: rb, nfa: rn, posbuf: Vec::new(), prev: Vec::new(), relaxed: None, bt: BtState::default(), first: Vec::new(), leave: Vec::new(), minlen: Vec::new(), wstack: Vec::new(), wtrail: Vec::new(), wait: 0, backoff: 0, sv: Saved::default(), keep: false, #[cfg(feature = "prof")] wf: [0; 8] }))
+            Some(Box::new(Engine { far: None, nsub: self.nsub, has_backref: false, fwd: rf, back: rb, nfa: rn, posbuf: Vec::new(), prev: Vec::new(), relaxed: None, bt: None, first: Vec::new(), leave: Vec::new(), minlen: Vec::new(), wstack: Vec::new(), wtrail: Vec::new(), wait: 0, backoff: 0, sv: Saved::default(), keep: false, #[cfg(feature = "prof")] wf: [0; 8] }))
         } else {
             None
         };
@@ -415,10 +769,78 @@ impl Regex {
                 self.has_inner = true;
             }
         }
-        self.eng = Some(Box::new(Engine { nsub: self.nsub, has_backref: self.has_backref, fwd, back, nfa, posbuf: Vec::new(), prev: Vec::new(), relaxed, bt: BtState::default(), first: Vec::new(), leave: Vec::new(), minlen: Vec::new(), wstack: Vec::new(), wtrail: Vec::new(), wait: 0, backoff: 0, sv: Saved::default(), keep: !self.has_backref, #[cfg(feature = "prof")] wf: [0; 8] }));
+        self.eng = Some(Box::new(Engine { far: match if self.has_backref && !self.icase { repeat_of(&self.ast) } else { None } { Some(r) => Some(Box::new(Far { rep: Some(r), cand_lo: usize::MAX, ..Far::default() })), None => None }, nsub: self.nsub, has_backref: self.has_backref, fwd, back, nfa, posbuf: Vec::new(), prev: Vec::new(), relaxed, bt: if self.has_backref { Some(Box::default()) } else { None }, first: Vec::new(), leave: Vec::new(), minlen: Vec::new(), wstack: Vec::new(), wtrail: Vec::new(), wait: 0, backoff: 0, sv: Saved::default(), keep: !self.has_backref, #[cfg(feature = "prof")] wf: [0; 8] }));
+        if !self.has_backref && !self.made && !self.all_lit {
+            self.seq_looked = true;
+            if let Some(q) = seq::Seq::new(&self.ast, self.nsub, self.multiline) {
+                let m = seq_modes();
+                if q.anchored {
+                    self.seq_modes = m & 7;
+                    if self.seq_modes != 0 {
+                        self.seq_modes |= SEQ_ANCHORED;
+                        self.seq = Some(Box::new(q));
+                    }
+                } else if self.pre_len != 0 {
+                    // (not anchored: looked for by its literal start, and kept for the loop of `s///g`)
+                    if q.det {
+                        self.seq_modes = m & 0x70;
+                        self.seq = Some(Box::new(q));
+                    }
+                } else {
+                    // (no literal start is looked for where it is one byte
+                    // or the regex has an assertion: the sequence looks
+                    // for its first byte)
+                    self.seq_modes = if m & 0x80 != 0 { m & 7 } else { 0 };
+                    if self.seq_modes != 0 || q.det {
+                        self.seq = Some(Box::new(q));
+                    }
+                }
+            }
+        }
         if self.made {
             self.ast = parse::Ast::Empty;
         }
+    }
+    /// The regex as a sequence that is not anchored and decided, for a
+    /// caller that goes through its matches itself (taken out, and put
+    /// back with `put_fuse`).  Looked at when first asked for: few
+    /// regexes are.
+    #[inline]
+    pub fn take_fuse(&mut self) -> Option<Box<seq::Seq>> {
+        if !self.seq_looked {
+            self.look_fuse();
+        }
+        match &self.seq {
+            Some(q) if !q.anchored && q.det => self.seq.take(),
+            _ => None,
+        }
+    }
+    #[inline(never)]
+    fn look_fuse(&mut self) {
+        self.seq_looked = true;
+        if self.has_backref || self.made {
+            return;
+        }
+        if let Some(q) = seq::Seq::new(&self.ast, self.nsub, self.multiline) {
+            if !q.anchored && q.det {
+                self.seq = Some(Box::new(q));
+            }
+        }
+    }
+    #[inline]
+    pub fn put_fuse(&mut self, q: Box<seq::Seq>) {
+        self.seq = Some(q);
+    }
+    #[cfg(feature = "prof")]
+    pub fn prof_add(&mut self, calls: u64, t: u64, bytes: u64) {
+        self.prof.0 += calls;
+        self.prof.1 += t;
+        self.prof.2 += calls;
+        self.prof_bytes += bytes;
+    }
+    #[cfg(feature = "prof")]
+    pub fn prof_ticks() -> u64 {
+        unsafe { ticks() }
     }
 
     /// What decides whether two regexes can share one automaton, and how it
@@ -434,6 +856,16 @@ impl Regex {
             return self.ast.clone();
         }
         ungroup(&relax(&self.ast, &self.ast))
+    }
+    /// Does `addr` match every buffer that this regex matches?  Told from
+    /// the two trees alone, and only where they are the same tree but for
+    /// what is wider in `addr`: a set that holds the other's, a repetition
+    /// of a set where this regex has a back-reference to a group made of
+    /// bytes of that set (`.*` for `\1`), groups or none.  Then a match of
+    /// this regex is, byte for byte, a match of `addr`.  "No" means "not
+    /// seen", not "no".
+    pub fn implies(&self, addr: &Regex) -> bool {
+        self.multiline == addr.multiline && self.icase == addr.icase && !self.made && !addr.made && !addr.has_backref && covers(&addr.ast, &self.ast, &self.ast)
     }
     /// What a search of this regex that finds nothing is taken to cost a
     /// byte of the buffer, in 64ths of a byte taken through a table: by
@@ -468,7 +900,7 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None }
+            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
     }
 }
 
@@ -553,6 +985,158 @@ fn inner_literal(t: &parse::Ast, jump: Option<&[u8]>) -> Option<(Vec<u8>, Option
     if best.is_empty() { None } else { Some((best, None)) }
 }
 
+/// For a regex whose top is a sequence with a group of a fixed length
+/// (at least one byte, not optional) and later a back-reference to it,
+/// the first of the regex, everything between them of a fixed length:
+/// the length of what stands before the group if that is fixed (else
+/// u32::MAX), the distance from the group's start to the back-reference,
+/// the group's length.  Every match has the group's bytes again at that
+/// distance (not so without regard to case: not asked then).
+fn repeat_of(t: &parse::Ast) -> Option<(u32, u32, u32)> {
+    use parse::Ast::*;
+    fn width(t: &parse::Ast) -> Option<u32> {
+        match t {
+            Empty | Assert(_) => Some(0),
+            Set(_) => Some(1),
+            Lit(v) => u32::try_from(v.len()).ok(),
+            Cat(a, b) => width(a)?.checked_add(width(b)?),
+            Alt(a, b) => {
+                let (x, y) = (width(a)?, width(b)?);
+                if x == y { Some(x) } else { None }
+            }
+            Group(_, a, _) => width(a),
+            Star(_) | Backref(_) => None,
+        }
+    }
+    /// what is known at one place of the sequence
+    struct At {
+        /// the bytes before it, or u32::MAX
+        before: u32,
+        /// per group that stands at a fixed distance behind: what was
+        /// before it, the distance, its length (none: a length of 0)
+        open: [(u32, u32, u32); 10],
+        out: Option<(u32, u32, u32)>,
+    }
+    fn inner(t: &parse::Ast, top: bool, open: &mut [(u32, u32, u32); 10]) {
+        match t {
+            Cat(a, b) | Alt(a, b) => {
+                inner(a, false, open);
+                inner(b, false, open);
+            }
+            Star(a) => inner(a, false, open),
+            Group(g, a, opt) => {
+                if !top || *opt {
+                    open[*g].2 = 0;
+                }
+                inner(a, false, open);
+            }
+            _ => {}
+        }
+    }
+    /// the items of the sequence in their order; false: the first
+    /// back-reference is met, nothing more to read
+    fn go(t: &parse::Ast, at: &mut At) -> bool {
+        match t {
+            Cat(a, b) => go(a, at) && go(b, at),
+            Backref(g) => {
+                let (k0, d, l) = at.open[*g];
+                if l != 0 {
+                    at.out = Some((k0, d, l));
+                }
+                false
+            }
+            x => {
+                match width(x) {
+                    Some(w) => {
+                        for o in at.open.iter_mut() {
+                            o.1 = o.1.saturating_add(w);
+                        }
+                        // (a group inside it is not one of the sequence)
+                        inner(x, true, &mut at.open);
+                        if let Group(g, _, false) = x {
+                            at.open[*g] = (at.before, w, w);
+                        }
+                        at.before = if at.before == u32::MAX { u32::MAX } else { at.before.saturating_add(w) };
+                    }
+                    None => {
+                        // (a length that is not fixed, a group of the same
+                        // number inside it or not: nothing behind it stands
+                        // at a fixed distance)
+                        at.open = [(0, 0, 0); 10];
+                        at.before = u32::MAX;
+                    }
+                }
+                true
+            }
+        }
+    }
+    let mut at = At { before: 0, open: [(0, 0, 0); 10], out: None };
+    go(t, &mut at);
+    at.out.filter(|&(k0, d, _)| d < u32::MAX / 2 && (k0 == u32::MAX || k0 < u32::MAX / 2))
+}
+
+/// The first bit set at or after `from`, of the bits of the places up to `len`.
+#[inline]
+fn next_bit(bits: &[u64], from: usize, len: usize) -> Option<usize> {
+    if from > len {
+        return None;
+    }
+    let mut w = from / 64;
+    let mut x = bits[w] & (u64::MAX << (from % 64));
+    loop {
+        if x != 0 {
+            return Some(w * 64 + x.trailing_zeros() as usize);
+        }
+        w += 1;
+        if w >= bits.len() {
+            return None;
+        }
+        x = bits[w];
+    }
+}
+
+/// The first place at or after `i` where the `l` bytes there stand again
+/// `d` bytes on.
+#[inline(never)]
+fn find_repeat(buf: &[u8], mut i: usize, d: usize, l: usize) -> Option<usize> {
+    let n = buf.len();
+    if n < d + l {
+        return None;
+    }
+    // (the last place the bytes can stand twice from)
+    let last = n - d - l;
+    while i <= last {
+        if i + d + 8 <= n {
+            // eight places at a time: a byte of zero where the two are the same
+            let a = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(buf[i + d..i + d + 8].try_into().unwrap());
+            let x = a ^ b;
+            let z = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+            if z == 0 {
+                i += 8;
+                continue;
+            }
+            i += (z.trailing_zeros() / 8) as usize;
+            if i > last {
+                return None;
+            }
+        } else if buf[i] != buf[i + d] {
+            i += 1;
+            continue;
+        }
+        // (the first byte is the same)
+        let mut k = 1;
+        while k < l && buf[i + k] == buf[i + d + k] {
+            k += 1;
+        }
+        if k == l {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// `pre` stands at the start of `rest`, the last bytes of a buffer.
 #[cold]
 #[inline(never)]
@@ -624,6 +1208,54 @@ fn find_group<'a>(t: &'a parse::Ast, g: usize) -> Option<&'a parse::Ast> {
             }
         }
         _ => None,
+    }
+}
+
+/// Is every string of `b` (a part of the regex `root`), where it stands, a
+/// string of `a` (see `Regex::implies`)?
+fn covers(a: &parse::Ast, b: &parse::Ast, root: &parse::Ast) -> bool {
+    use parse::Ast::*;
+    match (a, b) {
+        (Group(_, x, _), _) => covers(x, b, root),
+        (_, Group(_, y, _)) => covers(a, y, root),
+        (Empty, Empty) => true,
+        (Set(x), Set(y)) => (0..4).all(|i| y[i] & !x[i] == 0),
+        (Lit(x), Lit(y)) => x == y,
+        (Cat(a1, a2), Cat(b1, b2)) | (Alt(a1, a2), Alt(b1, b2)) => covers(a1, b1, root) && covers(a2, b2, root),
+        (Star(x), Star(y)) => covers(x, y, root),
+        (Assert(x), Assert(y)) => x == y,
+        (Star(x), Backref(g)) => match (&**x, find_group(root, *g)) {
+            (Set(s), Some(body)) => {
+                let mut all = [0u64; 4];
+                bytes_of(body, &mut all) && (0..4).all(|i| all[i] & !s[i] == 0)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The bytes the strings of `t` are made of, added to `out`; false: not
+/// told (a back-reference inside).
+fn bytes_of(t: &parse::Ast, out: &mut parse::Set) -> bool {
+    use parse::Ast::*;
+    match t {
+        Empty | Assert(_) => true,
+        Set(s) => {
+            for i in 0..4 {
+                out[i] |= s[i];
+            }
+            true
+        }
+        Lit(v) => {
+            for &c in v {
+                parse::set_add(out, c);
+            }
+            true
+        }
+        Cat(a, b) | Alt(a, b) => bytes_of(a, out) && bytes_of(b, out),
+        Star(a) | Group(_, a, _) => bytes_of(a, out),
+        Backref(_) => false,
     }
 }
 
@@ -745,7 +1377,7 @@ impl Occ {
         }
         #[cfg(feature = "prof")]
         unsafe { PROF_PRE[2] += 1; PROF_PRE[3] += (start == upto) as u64; }
-        match memchr::memchr(b, &buf[start..]) {
+        match find::at::<1>([b; 3], buf, start) {
             Some(i) => {
                 #[cfg(feature = "prof")]
                 unsafe { PROF_PRE[4] += i as u64; }
@@ -799,10 +1431,126 @@ impl std::hash::Hasher for Fx {
 }
 pub type FxB = std::hash::BuildHasherDefault<Fx>;
 
+/// A search can be made with the twin asked first or without it, and
+/// which is the cheaper is not known beforehand: the twin's call costs,
+/// and what it tells (no match; where one starts; where the longest
+/// ends) saves steps of the search or does not.  So both are measured:
+/// what a search cost each way when last tried (`avg`, in steps, the
+/// twin's call counted in; 0: not yet), and the cheaper is taken
+/// (`pick`: without the twin).  The steps spent are summed (`credit`),
+/// and when they come to eight times what the other way cost, twice
+/// over for every trial that changed nothing (`sure`, at most BT_SURE),
+/// one search is measured as it is and the next is made the other way
+/// (`trial`): a trial costs a small part of what is spent, and a regex
+/// whose buffers change is asked again in time.
+#[derive(Default, Clone, Copy)]
+struct Two {
+    avg: [u32; 2],
+    credit: u64,
+    /// (0 while a search is to be measured: the first two, and a trial's)
+    limit: u64,
+    sure: u8,
+    known: bool,
+    trial: bool,
+    pick: bool,
+    /// the next search is made without the twin
+    now: bool,
+}
+impl Two {
+    /// true: without the twin
+    #[inline]
+    fn alone(&self) -> bool {
+        self.now
+    }
+    /// a search made the one way (`alone`) or the other has cost this many steps
+    #[inline]
+    fn paid(&mut self, alone: bool, cost: u64) {
+        self.credit = self.credit.wrapping_add(cost);
+        if self.credit >= self.limit {
+            self.measured(alone, cost);
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn measured(&mut self, alone: bool, cost: u64) {
+        let c = cost.min(u32::MAX as u64 / 4) as u32;
+        let a = &mut self.avg[alone as usize];
+        *a = if *a == 0 { c + 1 } else { (*a + c + 1) / 2 };
+        if self.known && !self.trial {
+            // (what the way taken costs now; the other way next)
+            self.trial = true;
+            self.now = !self.pick;
+            self.limit = 0;
+            return;
+        }
+        if self.avg[0] == 0 || self.avg[1] == 0 {
+            // (the first search with the twin, the second without)
+            self.now = self.avg[0] != 0;
+            return;
+        }
+        let pick = self.avg[1] <= self.avg[0];
+        if self.trial && pick == self.pick {
+            self.sure = (self.sure + 1).min(BT_SURE);
+        } else {
+            self.sure = 0;
+        }
+        self.known = true;
+        self.pick = pick;
+        self.now = pick;
+        self.trial = false;
+        self.credit = 0;
+        self.limit = ((self.avg[!pick as usize] as u64 * 8) << self.sure).max(1);
+    }
+}
+
+/// What a regex with back-references keeps besides the state of its
+/// search, once more is known of it or of a buffer than its twin tells
+/// (apart from the engine, and made when first needed: an engine without
+/// it stays as small as it was).
+#[derive(Default)]
+struct Far {
+    /// see `repeat_of`: (the bytes before the group, or u32::MAX; the
+    /// distance of the back-reference from its group; the group's length)
+    rep: Option<(u32, u32, u32)>,
+    /// the backward automaton of `starts_all`, made when first asked for
+    ball: Option<Box<Back>>,
+    /// The twin of any other regex is asked for the leftmost start too,
+    /// once for every place a search fails at.  `tw_spent`: the bytes it
+    /// has read on the buffer `tw_key` (the epoch, where the buffer is,
+    /// its length), a call counted as BT_TWIN bytes more.
+    tw_key: (u64, usize, usize),
+    tw_spent: u64,
+    /// one bit a place of the buffer `cand_key`, from `cand_lo` on: a
+    /// match of the twin begins there
+    cand: Vec<u64>,
+    cand_key: (u64, usize, usize),
+    cand_lo: usize,
+    /// a search from such a place, with the twin asked for the longest
+    /// end (or for a no, or a later start) or without it
+    two: Two,
+}
+
 #[derive(Default)]
 struct BtState {
+    /// The twin of a regex that can only match at the start of the buffer
+    /// is asked for two things, a no and the longest end.  While it gives
+    /// neither (`tw_streak` answers in a row, more than `tw_need`), calls
+    /// are made without it, twice as many after every answer of no use
+    /// (`tw_wait` to go, of `tw_backoff`); a search without it that cost
+    /// more than its pass over the buffer doubles `tw_need`.
+    tw_wait: u32,
+    tw_backoff: u32,
+    tw_need: u32,
+    tw_streak: u32,
     memo: HashSet<(u32, u32, u32), FxB>,
-    intern: HashMap<(Regs, Regs), u32, FxB>,
+    /// the entries of `memo` made by `Bt::mark`: not counted against the room
+    marks: usize,
+    /// the registers of the key (and of the copy, where it is read) one
+    /// after the other: the two halves are of one length, so the whole is
+    /// unambiguous
+    intern: HashMap<Box<[(isize, isize)]>, u32, FxB>,
+    /// scratch for the key being looked up (no allocation unless it is new)
+    ikey: Vec<(isize, isize)>,
     /// the next number `intern` gives out (never one given before in the same search)
     next_id: u32,
     /// (loop, the end of its run, id) -> the lowest place the loop has been
@@ -858,16 +1606,27 @@ struct BtState {
     /// scratch: the bytes that must follow the way out of a loop
     needle: Vec<u8>,
     found: Vec<u32>,
-    /// The twin of a regex that can only match at the start of the buffer
-    /// is asked for two things, a no and the longest end.  While it gives
-    /// neither (`tw_streak` answers in a row, more than `tw_need`), calls
-    /// are made without it, twice as many after every answer of no use
-    /// (`tw_wait` to go, of `tw_backoff`); a search without it that cost
-    /// more than its pass over the buffer doubles `tw_need`.
-    tw_wait: u32,
-    tw_backoff: u32,
-    tw_need: u32,
-    tw_streak: u32,
+    /// the searcher for the bytes behind a loop made last, and for what:
+    /// the rounds of one loop ask for the same bytes again and again, and
+    /// making a searcher costs what a search of a few hundred bytes does
+    finder: Option<(Vec<u8>, Option<memchr::memmem::Finder<'static>>)>,
+    /// per NFA node: for the end of a group that every way on to the end
+    /// of the regex reads again by a back-reference, after a way that can
+    /// be long, the fewest bytes before the back-reference, with AGAIN_END
+    /// where that back-reference must end the buffer; u32::MAX for every
+    /// other node (see `recurs`)
+    again: Vec<u32>,
+    /// some node of `again` has AGAIN_END: `zr` is made beside `zs`
+    again_end: bool,
+    /// the start of a group whose text was asked for again (`recurs`), and
+    /// how many times in this search; for the start asked for twice, from
+    /// each place on, the longest text from that start that stands again
+    /// there or later (`zs` empty: not made)
+    z_at: usize,
+    z_asked: u32,
+    zs: Vec<u32>,
+    /// the Z-function itself (before the maximum), where `again_end`
+    zr: Vec<u32>,
 }
 
 struct BtLoop {
@@ -1041,12 +1800,26 @@ const BT_PAY: (usize, usize) = (1, 1);
 /// instructions that one step of the search stands for, where work that
 /// is not a step is counted in steps (measured at 4 and at 64 too)
 const BT_STEP: usize = 16;
+/// the bytes behind a loop from which the searcher for them is kept for
+/// the next round (measured at 8 and at 128 too)
+const BT_KEEP: usize = 32;
+/// the bytes a search for the way out of a loop reads for the price of
+/// the step that asks it (measured at 64 and at 1,024 too)
+const BT_SCAN: usize = 256;
 /// the steps a search is given without the memory, as a part of the nodes
 /// times the places (no constant: measured at a quarter and at four times)
 const BT_ALONE: (u64, u64) = (1, 1);
 /// instructions of a call of the twin before its first byte (the twin of
 /// a short buffer costs this, not its bytes; measured at 128 and 2048 too)
 const BT_TWIN: u64 = 512;
+/// The twin's calls for a start on one buffer come to this many passes
+/// over the rest of it before the pass for all starts is made: the pass
+/// is a loss where no start is asked for after it, and that loss is this
+/// part of what the calls had cost (measured at 1 and at 16 too).
+const BT_PASS: u64 = 4;
+/// see `Two`: a trial of the dearer way is at the least this many
+/// doublings apart (measured at 2 and at 10 too)
+const BT_SURE: u8 = 6;
 /// the registers have no name: the memory is not in use, or was not when
 /// they were put on the trail
 const BT_NO_ID: u32 = u32::MAX;
@@ -1100,7 +1873,10 @@ struct Engine {
     nfa: Nfa,
     back: Back,
     relaxed: Option<Box<Engine>>,
-    bt: BtState,
+    /// (of a regex with back-references only)
+    far: Option<Box<Far>>,
+    /// (only of a regex with back-references: the others stay small)
+    bt: Option<Box<BtState>>,
     posbuf: Vec<u32>,
     prev: Regs,
     /// for the walk without the backward pass: what `firsts` says, and how
@@ -1139,6 +1915,19 @@ struct Saved {
     gstart: usize,
     s: u32,
     gknown: bool,
+}
+
+/// The state of the backtracker: every engine of a regex with
+/// back-references has it from its making (`exec_bt` and what it calls
+/// are reached by no other).
+#[inline(always)]
+fn bts(bt: &mut Option<Box<BtState>>) -> &mut BtState {
+    debug_assert!(bt.is_some());
+    match bt {
+        Some(b) => b,
+        // SAFETY: made with `Some` whenever `has_backref`, and never taken
+        None => unsafe { std::hint::unreachable_unchecked() },
+    }
 }
 
 impl Engine {
@@ -1502,6 +2291,48 @@ impl Engine {
         true
     }
 
+    /// Every place from `lo` on that a match begins at, whatever its end,
+    /// one bit a place: one pass backward from the end of the buffer, of
+    /// the automaton that begins a match at every place it comes by.
+    #[inline(never)]
+    fn starts_all(&mut self, buf: &[u8], lo: usize, bits: &mut Vec<u64>, ball: &mut Option<Box<Back>>) {
+        if self.nfa.preds_eps.is_empty() {
+            self.nfa.make_preds();
+        }
+        let nfa = &self.nfa;
+        let back = ball.get_or_insert_with(|| {
+            let mut b = Back::new(nfa);
+            b.all = true;
+            Box::new(b)
+        });
+        back.maybe_flush();
+        let ncls = nfa.ncls;
+        let w = back.w;
+        bits.clear();
+        bits.resize(buf.len() / 64 + 1, 0);
+        let mut s = back.init(nfa.edge()) as usize;
+        let mut p = buf.len();
+        let mut acc = 0u64;
+        loop {
+            let c = if p > 0 { nfa.cls[buf[p - 1] as usize] as usize } else { ncls };
+            let i = s * w + c;
+            let mut e = back.trans[i];
+            if e == UNK {
+                e = back.compute(nfa, s as u32, c);
+            }
+            acc |= ((e & 1) as u64) << (p % 64);
+            if p % 64 == 0 || p == lo {
+                bits[p / 64] = acc;
+                acc = 0;
+                if p == lo {
+                    break;
+                }
+            }
+            s = (e >> 1) as usize;
+            p -= 1;
+        }
+    }
+
     /// The backward pass from the end of the match down to `lo`: the start
     /// of the match and, for the walk, the sifted set of every position.
     #[inline]
@@ -1628,9 +2459,9 @@ impl Engine {
                         let rest = &buf[p..end];
                         let q = p + match lv.kind {
                             LV_ALL => rest.len(),
-                            LV_ONE => memchr::memchr(lv.b[0], rest).unwrap_or(rest.len()),
-                            LV_TWO => memchr::memchr2(lv.b[0], lv.b[1], rest).unwrap_or(rest.len()),
-                            LV_THREE => memchr::memchr3(lv.b[0], lv.b[1], lv.b[2], rest).unwrap_or(rest.len()),
+                            LV_ONE => find::first::<1>([lv.b[0]; 3], rest).unwrap_or(rest.len()),
+                            LV_TWO => find::first::<2>([lv.b[0], lv.b[1], 0], rest).unwrap_or(rest.len()),
+                            LV_THREE => find::first::<3>([lv.b[0], lv.b[1], lv.b[2]], rest).unwrap_or(rest.len()),
                             _ => {
                                 let set = &fa.0;
                                 rest.iter().position(|&c| !has(set, c)).unwrap_or(rest.len())
@@ -1842,21 +2673,22 @@ impl Engine {
     #[inline(never)]
     fn run_bt_zero(&mut self, buf: &[u8], mode: Mode, regs: &mut Regs, occ: &mut Occ, budget: u64) -> bool {
         let n = self.nsub + 1;
-        let alone = self.bt.tw_wait > 0;
+        let alone = bts(&mut self.bt).tw_wait > 0;
         let bound;
         if alone {
-            self.bt.tw_wait -= 1;
+            bts(&mut self.bt).tw_wait -= 1;
             bound = buf.len() as isize;
         } else {
             if !self.relaxed.as_mut().unwrap().exec(buf, 0, usize::MAX, Mode::Span, regs, occ) {
-                self.bt.tw_streak = 0;
-                self.bt.tw_backoff = 0;
+                let st = bts(&mut self.bt);
+                st.tw_streak = 0;
+                st.tw_backoff = 0;
                 return false;
             }
             debug_assert!(regs[0].0 == 0);
             bound = regs[0].1;
         }
-        let st = &mut self.bt;
+        let st = bts(&mut self.bt);
         st.trail.clear();
         st.trail_id.clear();
         st.trail_g.clear();
@@ -1869,7 +2701,7 @@ impl Engine {
         let mut bt = Bt { nfa: &self.nfa, buf, n, id: BT_NO_ID, best_end: -1, bound, bool_mode: mode == Mode::Bool, done: false, memo: false, steps: budget, st };
         bt.dfs(self.nfa.start, 0);
         let (best_end, done, memo, used) = (bt.best_end, bt.done, bt.memo, budget.saturating_sub(bt.steps));
-        let st = &mut self.bt;
+        let st = bts(&mut self.bt);
         if alone {
             // (debug builds: the twin has a match wherever this regex has one, and none ends later)
             #[cfg(debug_assertions)]
@@ -1909,7 +2741,7 @@ impl Engine {
     fn run_bt(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ, budget: u64) -> bool {
         let n = self.nsub + 1;
         {
-            let st = &mut self.bt;
+            let st = bts(&mut self.bt);
             // (the room of the memory, should it be taken up: see BT_ROOM)
             st.room0 = buf.len() - from + 1;
             // (whether a loop can be left is asked at the first fork of
@@ -1920,6 +2752,11 @@ impl Engine {
             st.regs.resize(n, (-1, -1));
             st.prev.clear();
             st.prev.resize(n, (-1, -1));
+            // (what `recurs` knows is of the buffer of one call)
+            if st.z_at != usize::MAX {
+                st.z_at = usize::MAX;
+                st.zs.clear();
+            }
         }
         if self.nfa.only_at_zero && from == 0 {
             return self.run_bt_zero(buf, mode, regs, occ, budget);
@@ -1927,6 +2764,15 @@ impl Engine {
         let mut steps = budget;
         let mut memo = false;
         let mut from = from;
+        if let Some(fr) = &self.far {
+            if fr.rep.is_some() || (fr.cand_lo <= from && fr.cand_key == (occ.epoch(), buf.as_ptr() as usize, buf.len())) {
+                return self.run_bt_far(buf, from, mode, regs, occ, steps, memo);
+            }
+        }
+        // (the searches that may fail before `twin_limit` is asked, and
+        // how many of them are left: none fewer than BT_PASS come to a pass)
+        let mut limit = BT_PASS;
+        let mut left = limit;
         loop {
             // The twin without back-references matches wherever this regex
             // does: no match there, no match here; no match here starts
@@ -1938,13 +2784,9 @@ impl Engine {
             }
             let p = regs[0].0 as usize;
             let bound = regs[0].1;
-            let st = &mut self.bt;
-            for r in st.regs.iter_mut() {
-                *r = (-1, -1);
-            }
-            for r in st.prev.iter_mut() {
-                *r = (-1, -1);
-            }
+            // (the registers are as `run_bt` set them: a search that
+            // finds nothing puts them back, see `rewind`)
+            let st = bts(&mut self.bt);
             st.trail.clear();
             st.trail_id.clear();
             st.trail_g.clear();
@@ -1955,16 +2797,211 @@ impl Engine {
             st.far.clear();
             st.far_from = usize::MAX;
             let mut bt = Bt { nfa: &self.nfa, buf, n, id: BT_NO_ID, best_end: -1, bound, bool_mode: mode == Mode::Bool, done: false, memo, steps, st };
-            if bt.memo {
-                bt.id = bt.intern();
-            }
             bt.dfs(self.nfa.start, p);
             steps = bt.steps;
             memo = bt.memo;
+            if bt.best_end < 0 && !bt.done {
+                bt.rewind();
+            }
             if bt.best_end >= 0 {
                 let e = bt.best_end;
                 regs.clear();
-                regs.extend_from_slice(&self.bt.best);
+                regs.extend_from_slice(&bts(&mut self.bt).best);
+                regs[0] = (p as isize, e);
+                return true;
+            }
+            if bt.done {
+                return true;
+            }
+            if p == buf.len() || self.nfa.only_at_zero {
+                return false;
+            }
+            from = p + 1;
+            // Asked for a start again and again on one buffer, the twin
+            // has cost more than one pass backward, and that pass tells
+            // every place a match of the twin begins at: on with those
+            // (`run_bt_far`).
+            left -= 1;
+            if left == 0 {
+                limit = self.twin_limit(buf, from, occ, limit);
+                if limit == 0 {
+                    return self.run_bt_far(buf, from, mode, regs, occ, steps, memo);
+                }
+                left = limit;
+            }
+        }
+    }
+
+    /// The calls of the twin on this buffer still to go before the pass
+    /// for all starts is made (see BT_PASS; a call counted as BT_TWIN, its
+    /// bytes as nothing), `since` more of them made by now; none to go:
+    /// the pass is due.
+    #[cold]
+    #[inline(never)]
+    fn twin_limit(&mut self, buf: &[u8], from: usize, occ: &Occ, since: u64) -> u64 {
+        let key = (occ.epoch(), buf.as_ptr() as usize, buf.len());
+        let calls = BT_PASS * ((buf.len() - from) as u64 * BT_STEP as u64 + BT_TWIN) / BT_TWIN;
+        let st = self.far.get_or_insert_with(|| Box::new(Far { cand_lo: usize::MAX, ..Far::default() }));
+        let had = if st.tw_key == key { st.tw_spent / BT_TWIN } else { 0 } + since;
+        st.tw_key = key;
+        st.tw_spent = if had >= calls { u64::MAX } else { had * BT_TWIN };
+        calls.saturating_sub(had)
+    }
+
+    /// The search of `run_bt` from `from` on, for a regex or a buffer of
+    /// which more is known than the twin tells: the bytes a match must
+    /// have twice (`rep`), the places the twin's matches begin at (`cand`).
+    #[inline(never)]
+    fn run_bt_far(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ, steps: u64, memo: bool) -> bool {
+        let n = self.nsub + 1;
+        let key = (occ.epoch(), buf.as_ptr() as usize, buf.len());
+        let mut steps = steps;
+        let mut memo = memo;
+        let mut from = from;
+        let mut have = {
+            let fr = self.far.as_ref().unwrap();
+            fr.cand_key == key && from >= fr.cand_lo
+        };
+        let rep = self.far.as_ref().unwrap().rep;
+        loop {
+            // A back-reference at a fixed distance from its group of a
+            // fixed length: every match has those bytes twice at that
+            // distance.  No such place, no match; and where the bytes
+            // before the group are of a fixed length too, no match
+            // begins before the first such place allows.
+            if let Some((k0, d, l)) = rep {
+                let lo = from + if k0 == u32::MAX { 0 } else { k0 as usize };
+                match find_repeat(buf, lo, d as usize, l as usize) {
+                    None => {
+                        // (debug builds: the search without this finds nothing)
+                        #[cfg(debug_assertions)]
+                        {
+                            let keep = self.far.as_mut().unwrap().rep.take();
+                            let r = self.run_bt(buf, from, mode, regs, occ, steps);
+                            self.far.as_mut().unwrap().rep = keep;
+                            assert!(!r, "a match without the bytes twice");
+                        }
+                        return false;
+                    }
+                    Some(i) => {
+                        if k0 != u32::MAX {
+                            from = i - k0 as usize;
+                        }
+                    }
+                }
+            }
+            // The pass, once the twin's calls for a start have come to
+            // what it costs (see BT_PASS): from then on the start is the
+            // next place it tells, and the twin is asked for the longest
+            // end only, while searches with it cost less (see `Two`).
+            let fr = self.far.as_mut().unwrap();
+            if !have && fr.tw_key == key && fr.tw_spent >= BT_PASS * ((buf.len() - from) as u64 * BT_STEP as u64 + BT_TWIN) {
+                self.relaxed.as_mut().unwrap().starts_all(buf, from, &mut fr.cand, &mut fr.ball);
+                fr.cand_key = key;
+                fr.cand_lo = from;
+                have = true;
+            }
+            // A place to search from without the twin: the next the pass
+            // tells, or where the bytes stand twice.
+            let known = matches!(rep, Some((k0, _, _)) if k0 != u32::MAX);
+            let mut p = from;
+            if have {
+                p = match next_bit(&fr.cand, from, buf.len()) {
+                    Some(p) => p,
+                    None => {
+                        #[cfg(debug_assertions)]
+                        assert!(!self.relaxed.as_mut().unwrap().exec(buf, from, usize::MAX, Mode::Span, regs, occ), "a start of the twin not told");
+                        return false;
+                    }
+                };
+                #[cfg(debug_assertions)]
+                {
+                    let t = self.relaxed.as_mut().unwrap().exec(buf, from, usize::MAX, Mode::Span, regs, occ);
+                    assert!(t && regs[0].0 as usize == p, "another start of the twin");
+                }
+                if p > from && known {
+                    // (a later start: the bytes are asked for again from there)
+                    from = p;
+                    continue;
+                }
+            }
+            let (bound, alone);
+            if have || known {
+                // With the twin or without it, as searches have cost
+                // less so far (see `Two`).
+                alone = self.far.as_ref().unwrap().two.alone();
+                if alone {
+                    bound = buf.len() as isize;
+                } else {
+                    let t = self.relaxed.as_mut().unwrap().exec(buf, p, usize::MAX, Mode::Span, regs, occ);
+                    debug_assert!(!have || (t && regs[0].0 as usize == p));
+                    if !t || regs[0].0 as usize != p {
+                        // no match from here on, or none before a later
+                        // place: what the twin is asked for, and all it cost
+                        let q = if t { regs[0].0 as usize } else { buf.len() };
+                        self.far.as_mut().unwrap().two.paid(false, BT_TWIN / BT_STEP as u64 + (q - p) as u64 / 4);
+                        if !t {
+                            return false;
+                        }
+                        from = q;
+                        continue;
+                    }
+                    bound = regs[0].1;
+                }
+            } else {
+                let rel = self.relaxed.as_mut().unwrap();
+                if !rel.exec(buf, from, usize::MAX, Mode::Span, regs, occ) {
+                    return false;
+                }
+                p = regs[0].0 as usize;
+                bound = regs[0].1;
+                alone = false;
+                let st = self.far.as_mut().unwrap();
+                if st.tw_key != key {
+                    st.tw_key = key;
+                    st.tw_spent = 0;
+                }
+                st.tw_spent = st.tw_spent.saturating_add((bound as usize - from) as u64 * (BT_STEP as u64 / 4) + BT_TWIN);
+            }
+            // (the registers are as `run_bt` set them: a search that
+            // finds nothing puts them back, see `rewind`)
+            let st = bts(&mut self.bt);
+            st.trail.clear();
+            st.trail_id.clear();
+            st.trail_g.clear();
+            if st.first.is_empty() {
+                bt_tables(&self.nfa, st);
+            }
+            st.ahead.clear();
+            st.far.clear();
+            st.far_from = usize::MAX;
+            let mut bt = Bt { nfa: &self.nfa, buf, n, id: BT_NO_ID, best_end: -1, bound, bool_mode: mode == Mode::Bool, done: false, memo, steps, st };
+            bt.dfs(self.nfa.start, p);
+            let used = steps.saturating_sub(bt.steps);
+            steps = bt.steps;
+            memo = bt.memo;
+            if bt.best_end < 0 && !bt.done {
+                bt.rewind();
+            }
+            if alone {
+                // (debug builds: the twin has a match wherever this regex has one, and none ends later)
+                #[cfg(debug_assertions)]
+                if bt.best_end >= 0 || bt.done {
+                    let mut r2 = Regs::new();
+                    let t = self.relaxed.as_mut().unwrap().exec(buf, p, usize::MAX, Mode::Span, &mut r2, occ);
+                    assert!(t && r2[0].0 as usize == p, "a match without the twin's");
+                    assert!(bt.done || bt.best_end <= r2[0].1, "a match longer than the twin's");
+                }
+            }
+            if have || known {
+                // what the search cost, and the twin's call if it was asked
+                let cost = used.saturating_add(if alone { 0 } else { BT_TWIN / BT_STEP as u64 + (bound as usize - p) as u64 / 4 });
+                self.far.as_mut().unwrap().two.paid(alone, cost);
+            }
+            if bt.best_end >= 0 {
+                let e = bt.best_end;
+                regs.clear();
+                regs.extend_from_slice(&bts(&mut self.bt).best);
                 regs[0] = (p as isize, e);
                 return true;
             }
@@ -1979,6 +3016,160 @@ impl Engine {
     }
 }
 
+/// The ends of groups whose text must stand again further on (see
+/// `Bt::recurs`): the end of group g, where no way from it comes to the
+/// end of the regex without a back-reference to g (with gnulib's rules the
+/// group then has this text there: a group in a repetition, or one a path
+/// can go round, is refused), and where the way to that back-reference
+/// has a fork (else the search comes to it in a few steps by itself).
+/// The value is the fewest bytes between the end and the back-reference,
+/// with AGAIN_END where there is one back-reference to g and every way on
+/// from it comes to the end of the buffer (`$` without M, `\'`) before a
+/// byte: the text of the group must then end the buffer.
+fn bt_again(nfa: &Nfa) -> Vec<u32> {
+    let n = nfa.st.len();
+    let mut out = vec![u32::MAX; n];
+    if nfa.icase {
+        return out;
+    }
+    let mut seen = vec![u32::MAX; n];
+    let mut stack = Vec::new();
+    let mut dist = vec![u32::MAX; n];
+    let mut dq = std::collections::VecDeque::new();
+    for (i, st) in nfa.st.iter().enumerate() {
+        let (g, nx) = match *st {
+            St::Close(g, _, nx) => (g, nx),
+            _ => continue,
+        };
+        if !nfa.st.iter().any(|x| matches!(*x, St::Backref(h, _) if h == g)) {
+            continue;
+        }
+        // every way to the end passes a back-reference to g; one has a fork
+        let mut fork = false;
+        let mut ends = false;
+        stack.clear();
+        stack.push(nx);
+        while let Some(x) = stack.pop() {
+            if seen[x as usize] == i as u32 {
+                continue;
+            }
+            seen[x as usize] = i as u32;
+            match nfa.st[x as usize] {
+                St::Backref(h, _) if h == g => {}
+                St::Match => ends = true,
+                St::Split(a, b) => {
+                    fork = true;
+                    stack.push(a);
+                    stack.push(b);
+                }
+                St::Eps(nx) | St::Open(_, nx) | St::Close(_, _, nx) | St::Byte(_, nx) | St::Assert(_, nx) | St::Backref(_, nx) => stack.push(nx),
+            }
+        }
+        if ends || !fork {
+            continue;
+        }
+        // the fewest bytes to a back-reference to g (a byte counts one,
+        // all else nothing)
+        dist.iter_mut().for_each(|d| *d = u32::MAX);
+        dq.clear();
+        dist[nx as usize] = 0;
+        dq.push_back(nx);
+        let mut best = u32::MAX;
+        while let Some(x) = dq.pop_front() {
+            let d = dist[x as usize];
+            let mut go = |y: u32, w: u32, dq: &mut std::collections::VecDeque<u32>| {
+                if d + w < dist[y as usize] {
+                    dist[y as usize] = d + w;
+                    if w == 0 { dq.push_front(y) } else { dq.push_back(y) }
+                }
+            };
+            match nfa.st[x as usize] {
+                St::Backref(h, _) if h == g => best = std::cmp::min(best, d),
+                St::Match => {}
+                St::Split(a, b) => {
+                    go(a, 0, &mut dq);
+                    go(b, 0, &mut dq);
+                }
+                St::Byte(_, nx) => go(nx, 1, &mut dq),
+                St::Eps(nx) | St::Open(_, nx) | St::Close(_, _, nx) | St::Assert(_, nx) | St::Backref(_, nx) => go(nx, 0, &mut dq),
+            }
+        }
+        out[i] = std::cmp::min(best, AGAIN_END - 1);
+        let refs: Vec<usize> = nfa.st.iter().enumerate().filter(|(_, x)| matches!(**x, St::Backref(h, _) if h == g)).map(|(j, _)| j).collect();
+        if let [r] = refs[..] {
+            let St::Backref(_, rn) = nfa.st[r] else { unreachable!() };
+            let mut end = true;
+            let mut been = vec![false; n];
+            stack.clear();
+            stack.push(rn);
+            while let Some(x) = stack.pop() {
+                if std::mem::replace(&mut been[x as usize], true) {
+                    continue;
+                }
+                match nfa.st[x as usize] {
+                    St::Assert(parse::Assert::Eol, _) if !nfa.multiline => {}
+                    St::Assert(parse::Assert::BufLast, _) => {}
+                    St::Split(a, b) => {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                    St::Eps(nx) | St::Open(_, nx) | St::Close(_, _, nx) | St::Assert(_, nx) => stack.push(nx),
+                    St::Byte(..) | St::Backref(..) | St::Match => {
+                        end = false;
+                        break;
+                    }
+                }
+            }
+            if end {
+                out[i] |= AGAIN_END;
+            }
+        }
+    }
+    out
+}
+
+/// In `BtState::again`: the back-reference must end the buffer.
+const AGAIN_END: u32 = 1 << 31;
+
+/// The questions of `recurs` from one start before the pass that answers
+/// them is made (measured at 2, 4 and 8 too: each later pass loses)
+const Z_ASKED: u32 = 1;
+
+/// For every place i of `t`: the longest prefix of `t` that begins at i or
+/// later (the Z-function, then its maximum from the right; at 0 the whole).
+fn z_max(t: &[u8], out: &mut Vec<u32>, raw: Option<&mut Vec<u32>>) {
+    let n = t.len();
+    out.clear();
+    out.resize(n + 1, 0);
+    if n == 0 {
+        if let Some(raw) = raw {
+            raw.clear();
+            raw.push(0);
+        }
+        return;
+    }
+    out[0] = n as u32;
+    let (mut l, mut r) = (0usize, 0usize);
+    for i in 1..n {
+        let mut k = if i < r { std::cmp::min(r - i, out[i - l] as usize) } else { 0 };
+        while i + k < n && t[k] == t[i + k] {
+            k += 1;
+        }
+        out[i] = k as u32;
+        if i + k > r {
+            l = i;
+            r = i + k;
+        }
+    }
+    if let Some(raw) = raw {
+        raw.clear();
+        raw.extend_from_slice(out);
+    }
+    for i in (1..n).rev() {
+        out[i] = std::cmp::max(out[i], out[i + 1]);
+    }
+}
+
 /// What a search reads of the regex, made at the first search: the first
 /// bytes of every node, the loops over one set, the groups of the key.
 #[cold]
@@ -1987,6 +3178,10 @@ fn bt_tables(nfa: &Nfa, st: &mut BtState) {
     st.loops = bt_loops(nfa, &st.first);
     (st.key_mask, st.track) = bt_key(nfa);
     st.heads = bt_heads(nfa);
+    // (where an empty round of an optional group puts the registers back,
+    // a group's text can change on the way: not asked)
+    st.again = if st.track { vec![u32::MAX; nfa.st.len()] } else { bt_again(nfa) };
+    st.again_end = st.again.iter().any(|&a| a != u32::MAX && a & AGAIN_END != 0);
     for (i, (l, h)) in st.loops.iter_mut().zip(st.heads.iter()).enumerate() {
         l.head = *h != u64::MAX && !st.track && l.rkind == LV_NONE;
         if let (true, St::Split(_, b)) = (l.rkind != LV_NONE, nfa.st[i]) {
@@ -2163,12 +3358,20 @@ impl<'a> Bt<'a> {
         (l, r)
     }
     fn intern(&mut self) -> u32 {
-        let mask = self.st.key_mask;
-        let part = |r: &Regs| -> Regs { r.iter().enumerate().skip(1).filter(|(i, _)| *i > 64 || mask >> (i - 1) & 1 != 0).map(|(_, x)| *x).collect() };
-        let key = (part(&self.st.regs), if self.st.track { part(&self.st.prev) } else { Regs::new() });
-        if let Some(&id) = self.st.intern.get(&key) {
+        let st = &mut *self.st;
+        let mask = st.key_mask;
+        let mut key = std::mem::take(&mut st.ikey);
+        key.clear();
+        let part = |r: &Regs, key: &mut Vec<(isize, isize)>| key.extend(r.iter().enumerate().skip(1).filter(|(i, _)| *i > 64 || mask >> (i - 1) & 1 != 0).map(|(_, x)| *x));
+        part(&st.regs, &mut key);
+        if st.track {
+            part(&st.prev, &mut key);
+        }
+        if let Some(&id) = st.intern.get(&key[..]) {
+            st.ikey = key;
             return id;
         }
+        self.st.ikey = key;
         // The memory is bounded (`full`).  The numbers go on (one that the
         // trail still holds must never come to mean other registers);
         // should they run out, the search goes on without.
@@ -2179,6 +3382,7 @@ impl<'a> Bt<'a> {
         }
         let n = self.st.next_id;
         self.st.next_id += 1;
+        let key: Box<[(isize, isize)]> = self.st.ikey[..].into();
         self.st.intern.insert(key, n);
         n
     }
@@ -2196,6 +3400,7 @@ impl<'a> Bt<'a> {
             st.cover = Default::default();
         }
         st.memo.clear();
+        st.marks = 0;
         st.intern.clear();
         st.cover.clear();
         st.next_id = 0;
@@ -2207,20 +3412,107 @@ impl<'a> Bt<'a> {
         st.paid = 0;
         self.steps = u64::MAX;
         self.memo = true;
-        self.id = self.intern();
+        self.id = BT_NO_ID;
+    }
+    /// The number of the registers as the memory knows them, given when
+    /// first asked: a group of the key that opens or ends leaves no number
+    /// behind (`BT_NO_ID`), and a path that comes to no fork before the
+    /// next change never needs one (a group closed right before its
+    /// back-reference, at every end the search tries).
+    #[inline]
+    fn key_id(&mut self) -> u32 {
+        if self.id == BT_NO_ID {
+            self.id = self.intern();
+        }
+        self.id
+    }
+    /// Can the text `s..e` of a group stand again at `lo` or later.  A
+    /// group whose end every way on reads again, after a way with a fork,
+    /// is asked this at its end (see `bt_again`): where the text stands
+    /// nowhere further on, no way from here matches, and the search does
+    /// not walk them, once for every end the group can have.  (A group
+    /// from one start that can end at every place makes as many keys of
+    /// the memory as there are ends, and the walk between the group and
+    /// its back-reference is made for each.)
+    ///
+    /// Asked in a search with the memory (a long one): one pass over the
+    /// buffer from the group's start, made when the start is first asked
+    /// for (`Z_ASKED`), tells for every place the longest text from the
+    /// start that stands there or later (the Z-function of the buffer from
+    /// the start, and its maximum from each place on).  Where the text
+    /// must end the buffer (`end`), the Z-function itself tells whether
+    /// it does, and from `lo` or later.
+    #[cold]
+    #[inline(never)]
+    fn recurs(&mut self, s: usize, e: usize, lo: usize, end: bool) -> bool {
+        let len = e - s;
+        if len == 0 {
+            return true;
+        }
+        let buf = self.buf;
+        if lo + len > buf.len() {
+            return false;
+        }
+        let st = &mut *self.st;
+        if st.z_at != s || st.zs.is_empty() {
+            if st.z_at != s {
+                st.z_at = s;
+                st.z_asked = 0;
+                st.zs.clear();
+            }
+            st.z_asked += 1;
+            if st.z_asked < Z_ASKED {
+                return true;
+            }
+            z_max(&buf[s..], &mut st.zs, if st.again_end { Some(&mut st.zr) } else { None });
+        }
+        let r = if end { st.zr[buf.len() - len - s] as usize >= len } else { st.zs[lo - s] as usize >= len };
+        // (debug builds: for the first 2,000 short texts of a process and
+        // every 61st beyond, the answer is what a search for the text says;
+        // checking every one made a debug run of a fuzzer 5 times slower)
+        #[cfg(debug_assertions)]
+        {
+            static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let t = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if len <= 1 << 12 && (t < 2000 || t % 61 == 0) {
+                let want = if end { buf.ends_with(&buf[s..e]) } else { memchr::memmem::find(&buf[lo..], &buf[s..e]).is_some() };
+                assert_eq!(r, want, "the text stands again");
+            }
+        }
+        r
+    }
+    /// `seen` for a way out that `leave_loop` tries, at one of the last 32
+    /// places of a run (where the short way can stand): such marks are at
+    /// most 32 for an entry of `cover`, and are not counted against the
+    /// room (`marks`): they would fill it with places asked for by nothing
+    /// but the short way, and have it emptied.
+    #[inline]
+    fn mark(&mut self, node: u32, pos: usize) -> bool {
+        let id = self.key_id();
+        if id == BT_NO_ID {
+            return false;
+        }
+        let new = self.st.memo.insert((node, pos as u32, id));
+        self.st.marks += new as usize;
+        self.st.paid += !new as usize;
+        !new
     }
     /// true: seen before
     #[inline]
     fn seen(&mut self, node: u32, pos: usize) -> bool {
         self.room();
-        let seen = !self.st.memo.insert((node, pos as u32, self.id));
+        let id = self.key_id();
+        if id == BT_NO_ID {
+            return false;
+        }
+        let seen = !self.st.memo.insert((node, pos as u32, id));
         self.st.paid += seen as usize;
         seen
     }
     /// before an entry is added
     #[inline]
     fn room(&mut self) {
-        if self.st.memo.len() + self.st.cover.len() + self.st.intern.len() >= self.st.lim {
+        if self.st.memo.len() - self.st.marks + self.st.cover.len() + self.st.intern.len() >= self.st.lim {
             self.full();
         }
     }
@@ -2228,7 +3520,7 @@ impl<'a> Bt<'a> {
     #[inline(never)]
     fn full(&mut self) {
         let st = &mut *self.st;
-        let total = st.memo.len() + st.cover.len() + st.intern.len();
+        let total = st.memo.len() - st.marks + st.cover.len() + st.intern.len();
         if st.paid.saturating_mul(BT_PAY.0) >= (total - st.base).saturating_mul(BT_PAY.1) {
             st.lim = st.lim.saturating_mul(2);
             st.base = total;
@@ -2237,6 +3529,7 @@ impl<'a> Bt<'a> {
             // come again: what the other two hold under the old one is
             // dead, and goes with it)
             st.memo.clear();
+            st.marks = 0;
             st.cover.clear();
             st.intern.clear();
             st.base = 0;
@@ -2257,6 +3550,23 @@ impl<'a> Bt<'a> {
         self.st.trail.extend_from_slice(&self.st.prev);
         self.st.trail_id.push(self.id);
     }
+    /// After a search that found nothing: the registers as they were
+    /// before it.  All that it changed and has not put back is on the
+    /// trail, and the search from the next place need not set them anew.
+    #[inline]
+    fn rewind(&mut self) {
+        let n = self.n;
+        let st = &mut *self.st;
+        if !st.track {
+            while let Some(g) = st.trail_g.pop() {
+                st.regs[g as usize] = st.trail.pop().unwrap();
+            }
+        } else if !st.trail_id.is_empty() {
+            st.regs.copy_from_slice(&st.trail[..n]);
+            st.prev.copy_from_slice(&st.trail[n..2 * n]);
+        }
+        debug_assert!(st.regs.iter().chain(st.prev.iter()).all(|r| *r == (-1, -1)), "a register changed and not on the trail");
+    }
     #[inline]
     fn unwind(&mut self, mark: usize) {
         if !self.st.track {
@@ -2264,9 +3574,6 @@ impl<'a> Bt<'a> {
                 self.id = self.st.trail_id.pop().unwrap();
                 let g = self.st.trail_g.pop().unwrap();
                 self.st.regs[g as usize] = self.st.trail.pop().unwrap();
-            }
-            if self.id == BT_NO_ID && self.memo {
-                self.id = self.intern();
             }
             return;
         }
@@ -2277,9 +3584,6 @@ impl<'a> Bt<'a> {
             self.st.prev.copy_from_slice(&self.st.trail[t - n..]);
             self.st.regs.copy_from_slice(&self.st.trail[t - 2 * n..t - n]);
             self.st.trail.truncate(t - 2 * n);
-        }
-        if self.id == BT_NO_ID && self.memo {
-            self.id = self.intern();
         }
     }
     /// The bytes that must stand where the way `b` is taken, as far as they
@@ -2454,6 +3758,22 @@ impl<'a> Bt<'a> {
     }
     /// The ways out (`b`) of the loop `node` whose run began at `pos` and
     /// can go on to `q`: from `q` down.
+    /// The searcher kept for `needle` (`BT_KEEP`): made from the second
+    /// search for the same bytes on (out of line: `leave_loop` is inlined
+    /// into `dfs`, and this is not its hot part)
+    #[cold]
+    #[inline(never)]
+    fn kept_finder(&mut self, needle: &[u8]) -> (Vec<u8>, Option<memchr::memmem::Finder<'static>>) {
+        let mut slot = self.st.finder.take().unwrap_or_default();
+        if slot.0 != needle {
+            slot.0.clear();
+            slot.0.extend_from_slice(needle);
+            slot.1 = None;
+        } else if slot.1.is_none() {
+            slot.1 = Some(memchr::memmem::Finder::new(needle).into_owned());
+        }
+        slot
+    }
     fn leave_loop(&mut self, node: u32, b: u32, pos: usize, q: usize, limit: usize) {
         let f = self.st.first[b as usize];
         // A run entered before at a lower place, with the same key: every
@@ -2461,11 +3781,12 @@ impl<'a> Bt<'a> {
         // being walked is below every place it can lead to, or is this
         // very place reached again without a byte taken).
         let mut q_top = q;
-        if self.memo {
+        let id = if self.memo { self.key_id() } else { BT_NO_ID };
+        if id != BT_NO_ID {
             self.room();
-            match self.st.cover.insert((node, q as u32, self.id), pos as u32) {
+            match self.st.cover.insert((node, q as u32, id), pos as u32) {
                 Some(low) if low as usize <= pos => {
-                    self.st.cover.insert((node, q as u32, self.id), low);
+                    self.st.cover.insert((node, q as u32, id), low);
                     self.st.paid += 1;
                     return;
                 }
@@ -2478,7 +3799,10 @@ impl<'a> Bt<'a> {
         }
         let tries = |me: &mut Self, r: usize| -> bool {
             // true: stop
-            if r < q && me.memo && me.seen(node, r) {
+            // (marked for the short way, below, which only ever stands at
+            // the last 32 places of a run: a mark for every place tried
+            // would fill the memory with places asked for by nothing else)
+            if r < q && r + 32 > q && me.memo && me.mark(node, r) {
                 return false;
             }
             let mark = me.st.trail_id.len();
@@ -2514,18 +3838,35 @@ impl<'a> Bt<'a> {
                 // only where those bytes stand (and end by `limit`) can the way out get anywhere
                 let needle = std::mem::take(&mut self.st.needle);
                 let mut end = std::cmp::min(q_top + k, limit);
+                // (the bytes searched past the first BT_SCAN are taken from
+                // the steps the search has left, as `can_leave` does: a
+                // search without the memory that searches far at every
+                // fork is not short)
                 if k == 1 {
+                    let top = end;
                     while let Some(i) = memchr::memrchr(needle[0], &self.buf[pos..end]) {
                         if tries(self, pos + i) {
                             break;
                         }
                         end = pos + i;
                     }
+                    self.steps = self.steps.saturating_sub(((top - pos).saturating_sub(BT_SCAN) / BT_STEP) as u64);
                 } else {
                     // (the search goes forward, piece by piece from the
                     // last: forward is the one that is fast)
                     const PIECE: usize = 1 << 14;
-                    let finder = memchr::memmem::Finder::new(&needle);
+                    // (a searcher for many bytes is kept from the second
+                    // search for the same bytes on: most are searched for
+                    // once, and a searcher for a few is made in no time)
+                    let slot = if k >= BT_KEEP { self.kept_finder(&needle) } else { Default::default() };
+                    let here;
+                    let finder = match &slot.1 {
+                        Some(f) => f,
+                        None => {
+                            here = memchr::memmem::Finder::new(&needle);
+                            &here
+                        }
+                    };
                     let mut found = std::mem::take(&mut self.st.found);
                     // the occurrences that begin in [lo, hi)
                     let mut hi = end + 1 - std::cmp::min(k, end + 1);
@@ -2533,6 +3874,7 @@ impl<'a> Bt<'a> {
                         let lo = std::cmp::max(pos, hi.saturating_sub(PIECE));
                         found.clear();
                         let hay = &self.buf[lo..hi + k - 1];
+                        self.steps = self.steps.saturating_sub((hay.len().saturating_sub(BT_SCAN) / BT_STEP) as u64);
                         let mut at = 0;
                         while let Some(i) = finder.find(&hay[at..]) {
                             found.push((lo + at + i) as u32);
@@ -2546,6 +3888,9 @@ impl<'a> Bt<'a> {
                         hi = lo;
                     }
                     self.st.found = found;
+                    if k >= BT_KEEP {
+                        self.st.finder = Some(slot);
+                    }
                 }
                 self.st.needle = needle;
                 return;
@@ -2629,9 +3974,9 @@ impl<'a> Bt<'a> {
                     let lp = &self.st.loops[node as usize];
                     let find = |kind: u8, b: &[u8; 3], set: &parse::Set, rest: &[u8]| match kind {
                         LV_ALL => rest.len(),
-                        LV_ONE => memchr::memchr(b[0], rest).unwrap_or(rest.len()),
-                        LV_TWO => memchr::memchr2(b[0], b[1], rest).unwrap_or(rest.len()),
-                        LV_THREE => memchr::memchr3(b[0], b[1], b[2], rest).unwrap_or(rest.len()),
+                        LV_ONE => find::first::<1>([b[0]; 3], rest).unwrap_or(rest.len()),
+                        LV_TWO => find::first::<2>([b[0], b[1], 0], rest).unwrap_or(rest.len()),
+                        LV_THREE => find::first::<3>([b[0], b[1], b[2]], rest).unwrap_or(rest.len()),
                         _ => rest.iter().position(|&c| !parse::set_has(set, c)).unwrap_or(rest.len()),
                     };
                     // (no match from this start ends after `bound`)
@@ -2686,15 +4031,21 @@ impl<'a> Bt<'a> {
                     self.save(g as usize + 1);
                     self.st.regs[g as usize + 1] = (pos as isize, -1);
                     if self.memo && (g > 63 || self.st.key_mask >> g & 1 != 0) {
-                        self.id = self.intern();
+                        self.id = BT_NO_ID;
                     }
                     node = nx;
                 }
                 St::Close(g, opt, nx) => {
                     self.save(g as usize + 1);
                     close_reg(&mut self.st.regs, &mut self.st.prev, g as usize + 1, pos as isize, opt, self.st.track);
-                    if self.memo && (self.st.track || g > 63 || self.st.key_mask >> g & 1 != 0) {
-                        self.id = self.intern();
+                    if self.memo {
+                        if self.st.track || g > 63 || self.st.key_mask >> g & 1 != 0 {
+                            self.id = BT_NO_ID;
+                        }
+                        let gap = self.st.again[node as usize];
+                        if gap != u32::MAX && !self.recurs(self.st.regs[g as usize + 1].0 as usize, pos, pos + (gap & !AGAIN_END) as usize, gap & AGAIN_END != 0) {
+                            return;
+                        }
                     }
                     node = nx;
                 }

@@ -1,5 +1,8 @@
 //! The interpreter, after GNU sed 4.10 execute.c: same order of effects.
 
+use crate::regex::seq::{find_byte, Tried};
+#[allow(unused_imports)]
+use crate::regex::Regex;
 use crate::regex::{Mode, Occ, Regs};
 #[allow(unused_imports)]
 use crate::runs::{Runs, NONE};
@@ -228,6 +231,8 @@ pub struct Exec<'a> {
     last_site: Option<usize>,
     pub runs: Runs,
     hot: Vec<Hot>,
+    /// the matches of `s///g` after the first go through `subst_fused`
+    fuse_on: bool,
 }
 
 /// What the interpreter reads of a command before it does anything: a
@@ -237,7 +242,8 @@ pub struct Exec<'a> {
 #[repr(C)]
 struct Hot {
     op: u8,
-    /// 0: no address; 1: one regex, of the site `site`; 2: anything else
+    /// 0: no address; 1: one regex, of the site `site`; 2: anything else;
+    /// 3: one regex that the command's own implies (`Exec::implied`)
     addr: u8,
     bang: bool,
     /// `Runs::kind`
@@ -248,6 +254,9 @@ struct Hot {
     /// the command after this one, past labels and `}` likewise
     next: u32,
 }
+/// How many times at most an implied address that has said yes is then not asked.
+const IMPLIED_MOST: u64 = 63;
+use crate::regex::{SEQ_CAND, SEQ_DEBT as FUSE_DEBT, SEQ_SLACK as FUSE_SLACK};
 const OP_OTHER: u8 = 0;
 const OP_JUMP: u8 = 1;
 const OP_T: u8 = 2;
@@ -267,7 +276,8 @@ fn hot_of(sc: &Script, runs: &Runs) -> Vec<Hot> {
             let c = &sc.cmds[pc];
             let (addr, site) = match (&c.a1, &c.a2) {
                 (None, _) => (0, 0),
-                (Some(Addr::Regex(s)), None) => (1, *s as u32),
+                // (1 and 3: a regex of its own; the empty regex, the last one used, is asked as any other address)
+                (Some(Addr::Regex(s)), None) if sc.sites[*s].engine.is_some() => (if c.implied { 3 } else { 1 }, *s as u32),
                 _ => (2, 0),
             };
             let (op, j) = match &c.kind {
@@ -358,6 +368,7 @@ impl<'a> Exec<'a> {
             regs: Vec::new(),
             occ: Occ::new(),
             last_site: None,
+            fuse_on: crate::regex::seq_fuse(),
             runs,
         }
     }
@@ -486,28 +497,14 @@ impl<'a> Exec<'a> {
     fn match_regex(&mut self, site: usize, from: usize, regsize: usize) -> bool {
         #[cfg(feature = "prof")]
         let _ph = Phase(crate::count::phase(5));
-        let site = match self.sc.sites[site].engine {
-            Some(_) => {
+        // (a regex of its own, its groups as asked: the commonest; the rest is `resolve_site`)
+        let e = match self.sc.sites[site] {
+            Site { engine: Some(e), no_sub } if !no_sub || regsize == 0 => {
                 self.last_site = Some(site);
-                site
+                e
             }
-            None => match self.last_site {
-                Some(s) => s,
-                None => {
-                    self.flush_all();
-                    die("no previous regular expression", 1)
-                }
-            },
+            _ => self.resolve_site(site, regsize),
         };
-        let st = &mut self.sc.sites[site];
-        let e = st.engine.unwrap();
-        if st.no_sub && regsize > 0 {
-            if self.sc.engines[e].nsub < regsize - 1 {
-                self.flush_all();
-                die(&format!("invalid reference \\{} on 's' command's RHS", regsize - 1), 1);
-            }
-            st.no_sub = false;
-        }
         let mode = match regsize {
             0 => Mode::Bool,
             1 => Mode::Span,
@@ -515,7 +512,15 @@ impl<'a> Exec<'a> {
         };
         #[cfg(feature = "prof")]
         {
+            let on = unsafe { CMD_ON };
+            let t0 = if on { Regex::prof_ticks() } else { 0 };
             let r = self.sc.engines[e].exec(&self.line.buf[self.line.off..], from, mode, &mut self.regs, &mut self.occ);
+            if on {
+                unsafe {
+                    CMD_SEARCH.0 += Regex::prof_ticks() - t0;
+                    CMD_SEARCH.1 += 1;
+                }
+            }
             unsafe {
                 // SEDES_DOUBLE=miss|bool|span|caps: that kind of call is made twice (what it costs)
                 if PROF_DOUBLE == 0 {
@@ -548,7 +553,23 @@ impl<'a> Exec<'a> {
         }
         #[cfg(not(feature = "prof"))]
         {
+            #[cfg(feature = "icnt")]
+            let path = self.sc.engines[e].path(mode, &self.occ);
+            #[cfg(feature = "icnt")]
+            crate::icnt::dump(e, &self.line.buf[self.line.off..]);
+            #[cfg(feature = "icnt")]
+            unsafe {
+                crate::icnt::CUR = e
+            };
+            #[cfg(feature = "icnt")]
+            let ic = if unsafe { crate::icnt::ON } { Some(crate::icnt::mark()) } else { None };
             let r = self.sc.engines[e].exec(&self.line.buf[self.line.off..], from, mode, &mut self.regs, &mut self.occ);
+            #[cfg(feature = "icnt")]
+            if let Some(a) = ic {
+                let m = crate::icnt::mark();
+                crate::icnt::add(if unsafe { crate::icnt::CTX } == 0 { crate::icnt::E_ADDR } else { crate::icnt::E_S }, a, m);
+                crate::icnt::eng(e, path, a, m, (self.line.buf.len() - self.line.off) as u64);
+            }
             if self.runs.armed {
                 self.runs.armed = false;
                 if r {
@@ -557,6 +578,63 @@ impl<'a> Exec<'a> {
             }
             r
         }
+    }
+
+    /// The regex address of a command (`Hot::addr` 1 and 3): a site with a
+    /// regex of its own, asked yes or no from the start of the pattern space.
+    /// What `match_regex` does besides is known not to be needed here: no
+    /// empty regex to resolve, no groups to check, no mode to choose.
+    #[inline(always)]
+    fn match_addr(&mut self, site: usize) -> bool {
+        #[cfg(any(feature = "prof", feature = "icnt"))]
+        return self.match_regex(site, 0, 0);
+        #[cfg(not(any(feature = "prof", feature = "icnt")))]
+        {
+            let e = match self.sc.sites[site].engine {
+                Some(e) => e,
+                None => unreachable!(),
+            };
+            self.last_site = Some(site);
+            let r = self.sc.engines[e].exec_addr(&self.line.buf[self.line.off..], &mut self.regs, &mut self.occ);
+            if self.runs.armed {
+                self.runs.armed = false;
+                if r {
+                    self.runs.hit();
+                }
+            }
+            r
+        }
+    }
+
+    /// (see `match_regex`) the engine a site asks: the empty regex is the
+    /// last one used; a regex an address compiled without groups is checked
+    /// once against what a replacement asks of it
+    #[cold]
+    #[inline(never)]
+    fn resolve_site(&mut self, site: usize, regsize: usize) -> usize {
+        let site = match self.sc.sites[site].engine {
+            Some(_) => {
+                self.last_site = Some(site);
+                site
+            }
+            None => match self.last_site {
+                Some(s) => s,
+                None => {
+                    self.flush_all();
+                    die("no previous regular expression", 1)
+                }
+            },
+        };
+        let st = &mut self.sc.sites[site];
+        let e = st.engine.unwrap();
+        if st.no_sub && regsize > 0 {
+            if self.sc.engines[e].nsub < regsize - 1 {
+                self.flush_all();
+                die(&format!("invalid reference \\{} on 's' command's RHS", regsize - 1), 1);
+            }
+            st.no_sub = false;
+        }
+        e
     }
 
     fn match_an_address(&mut self, cmd: usize, second: bool) -> bool {
@@ -573,13 +651,73 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// The address of the command `cmd`, a regex that the regex of the
+    /// command itself (an `s`) implies: "selected" without asking is
+    /// always right, since the `s` does nothing where its regex does not
+    /// match.  Asking pays where the address mostly says no (it is the
+    /// cheaper of the two to say it), and is wasted where it says yes.
+    ///
+    /// So it is asked, and every yes doubles the number of times it is
+    /// then not asked (up to `IMPLIED_MOST`); a no ends that.  After
+    /// `IMPLIED_MOST` noes one after the other the command is run as
+    /// written, its address asked every time and nothing counted (the
+    /// interpreter's loop reads it as any regex address); there
+    /// `do_subst` sees the times the address says yes, and after
+    /// `IMPLIED_MOST` of them the command comes back here.
+    ///
+    /// The state is kept where a range has its state, which this command
+    /// has not: the times left not to ask (from bit 32), the times after
+    /// the next yes (16 bits), the noes one after the other (from bit 16).
+    #[inline(never)]
+    fn implied(&mut self, cmd: usize, site: usize) -> bool {
+        let st = self.range[cmd].1;
+        if st >> 32 != 0 {
+            self.range[cmd].1 = st - (1 << 32);
+            return true;
+        }
+        let r = self.match_addr(site);
+        self.range[cmd].1 = if r {
+            let b = ((st & 0xffff) * 2 + 1).min(IMPLIED_MOST);
+            b << 32 | b
+        } else {
+            let noes = (st >> 16 & 0xffff) + 1;
+            if noes >= IMPLIED_MOST {
+                self.hot[cmd].addr = 1;
+                if let Kind::S(s) = &mut self.sc.cmds[cmd].kind {
+                    s.asked = 1;
+                }
+                0
+            } else {
+                noes << 16
+            }
+        };
+        r
+    }
+    /// (see `implied`) the address of `cmd`, asked every time, has said yes
+    #[cold]
+    fn implied_yes(&mut self, cmd: usize) {
+        if let Kind::S(s) = &mut self.sc.cmds[cmd].kind {
+            s.asked += 1;
+            if s.asked as u64 > IMPLIED_MOST {
+                s.asked = 0;
+                self.hot[cmd].addr = 3;
+                self.range[cmd].1 = 0;
+            }
+        }
+    }
+
     fn match_address(&mut self, cmd: usize) -> bool {
         let c = &self.sc.cmds[cmd];
         if c.a1.is_none() {
             return true;
         }
         if c.a2.is_none() {
-            return self.match_an_address(cmd, false);
+            // (`$` and a line number alone are asked here; a line with input after it in the buffer is not the last)
+            return match c.a1 {
+                Some(Addr::Num(n)) => n == self.input.line_number,
+                Some(Addr::Last) if self.input.pos < self.input.end => false,
+                _ => self.match_an_address(cmd, false),
+            };
         }
         let l = self.input.line_number;
         if self.range[cmd].0 != R_ACTIVE {
@@ -643,18 +781,199 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// The matches of the `s` command `cmd` from `start` on, where its
+    /// regex is a decided sequence that begins with one byte (`seq.rs`):
+    /// found and replaced in one loop, the regex engine not entered.
+    /// What stands between the matches and their replacements are appended
+    /// to `accum`, as `do_subst` does for one match; `start` is left where
+    /// the next search would begin.  true: there is no further match to
+    /// handle (none in the buffer, or the one asked for is replaced);
+    /// false: `do_subst` goes on from `start` with the automaton (the
+    /// regex is no such sequence, or the loop gave up).
+    ///
+    /// The loop gives up when the bytes it has read at places that were no
+    /// match are more than the bytes it has passed (`SEQ_DEBT`): bytes
+    /// that begin like a match and are none, one after the other, are the
+    /// automaton's to read, which reads each byte once.
+    #[inline(never)]
+    fn subst_fused<const CAPS: bool>(&mut self, cmd: usize, start: &mut usize, count: &mut u64, numb: u64, global: bool) -> bool {
+        // (an `s` with the empty regex has the regex of the moment: not looked at)
+        let (site, known) = match &self.sc.cmds[cmd].kind {
+            Kind::S(s) => (s.site, s.fuse),
+            _ => unreachable!(),
+        };
+        let e = match self.sc.sites[site].engine {
+            Some(e) if self.fuse_on || known == 1 => e,
+            _ => return self.no_fuse(cmd),
+        };
+        let mut seq = match self.sc.engines[e].take_fuse() {
+            Some(q) => q,
+            None => return self.no_fuse(cmd),
+        };
+        if known == 0 {
+            if let Kind::S(s) = &mut self.sc.cmds[cmd].kind {
+                s.fuse = 1;
+            }
+        }
+
+        #[cfg(feature = "prof")]
+        let (t0, c0) = (Regex::prof_ticks(), *count);
+        let off = self.line.off;
+        let rep: &[Rep] = match &self.sc.cmds[cmd].kind {
+            Kind::S(s) => &s.rep,
+            _ => unreachable!(),
+        };
+        let buf = &self.line.buf[off..];
+        let regs = &mut self.regs;
+        if CAPS {
+            regs.clear();
+            regs.resize(seq.nsub as usize + 1, (-1, -1));
+        }
+        let accum = &mut self.accum;
+        let begin = *start;
+        // where the text not yet copied begins, and where the next match is looked for
+        let mut from = begin;
+        let mut look = begin;
+        let mut debt = seq.owed();
+        let first = seq.first;
+        // how far the buffer has been passed
+        let mut reach;
+        let done = loop {
+            let cand = match find_byte(buf, look, first) {
+                Some(c) => c,
+                None => {
+                    reach = buf.len();
+                    break true;
+                }
+            };
+            reach = cand;
+            match seq.attempt::<CAPS>(buf, cand, if CAPS { 0 } else { 1 }, regs) {
+                Tried::End(eo) => {
+                    #[cfg(debug_assertions)]
+                    {
+                        let mut r0 = Regs::new();
+                        let want = self.sc.engines[e].exec(buf, from, if CAPS { Mode::Caps } else { Mode::Span }, &mut r0, &mut self.occ);
+                        assert!(want && r0[0] == (cand as isize, eo as isize), "fused: the automaton has {:?}, the sequence {} to {}", r0.first(), cand, eo);
+                        if CAPS {
+                            assert_eq!(r0[1..], regs[1..], "fused: other groups");
+                        }
+                    }
+                    if from < cand {
+                        accum.extend_from_slice(&buf[from..cand]);
+                    }
+                    *count += 1;
+                    from = eo;
+                    look = eo;
+                    reach = eo;
+                    if *count >= numb {
+                        for r in rep {
+                            match r {
+                                Rep::Lit(l) => accum.extend_from_slice(l),
+                                Rep::Group(0) => accum.extend_from_slice(&buf[cand..eo]),
+                                Rep::Group(i) => {
+                                    if CAPS {
+                                        let (so, eo) = regs[*i];
+                                        if so >= 0 && eo > so {
+                                            accum.extend_from_slice(&buf[so as usize..eo as usize]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.replaced = true;
+                        if !global {
+                            break true;
+                        }
+                    } else {
+                        accum.extend_from_slice(&buf[cand..eo]);
+                    }
+                }
+                Tried::No(i) => {
+                    debt += (i + SEQ_CAND) as isize;
+                    look = cand + 1;
+                    // (`i`: the bytes read from `cand` on, the first not counted)
+                    if debt * FUSE_DEBT.1 as isize > ((cand - begin) * FUSE_DEBT.0 + FUSE_SLACK) as isize {
+                        // (no match begins before `look`: the search that follows goes on from there)
+                        accum.extend_from_slice(&buf[from..look]);
+                        from = look;
+                        break false;
+                    }
+                }
+                Tried::Never => {
+                    reach = buf.len();
+                    break true;
+                }
+                Tried::Unknown => {
+                    accum.extend_from_slice(&buf[from..cand]);
+                    from = cand;
+                    break false;
+                }
+            }
+        };
+        #[cfg(debug_assertions)]
+        if done && (global || *count < numb) {
+            let mut r0 = Regs::new();
+            assert!(!self.sc.engines[e].exec(buf, from, Mode::Span, &mut r0, &mut self.occ), "fused: the automaton has a match more, {:?}", r0);
+        }
+        seq.settle(debt, reach - begin, !done);
+        *start = from;
+        #[cfg(feature = "prof")]
+        {
+            let dt = Regex::prof_ticks() - t0;
+            self.sc.engines[e].prof_add(*count - c0, dt, (from - begin) as u64);
+            unsafe {
+                CMD_SEARCH.2 += dt;
+            }
+        }
+        self.sc.engines[e].put_fuse(seq);
+        done
+    }
+
+    /// (the sequence of the `s` at `site`, which the loop has gone through before, gave up and waits)
+    #[inline(never)]
+    fn fuse_waits(&mut self, site: usize) -> bool {
+        match self.sc.sites[site].engine {
+            Some(e) => self.sc.engines[e].seq_waits(),
+            None => false,
+        }
+    }
+
+    #[cold]
+    fn no_fuse(&mut self, cmd: usize) -> bool {
+        if let Kind::S(s) = &mut self.sc.cmds[cmd].kind {
+            s.fuse = 2;
+        }
+        false
+    }
+
+    // (in the loop of the cycle, as that is in `run`: said, since whether
+    // the compiler does it of itself turns on small changes elsewhere,
+    // and a cycle that is a call costs some 35 instructions more)
+    #[inline(always)]
     fn do_subst(&mut self, cmd: usize) {
         #[cfg(feature = "prof")]
         let _ph = Phase(crate::count::phase(6));
-        let (site, max_id, global, numb, print, outf, norep) = match &self.sc.cmds[cmd].kind {
-            Kind::S(s) => (s.site, s.max_id, s.global, s.numb, s.print, s.outf, s.rep.is_empty()),
+        let (site, max_id, global, numb, print, outf, norep, fuse, asked) = match &self.sc.cmds[cmd].kind {
+            Kind::S(s) => (s.site, s.max_id, s.global, s.numb, s.print, s.outf, s.rep.is_empty(), s.fuse, s.asked),
             _ => unreachable!(),
         };
+        if asked != 0 {
+            self.implied_yes(cmd);
+        }
         let mut start = 0usize;
         let mut last_end = 0usize;
         let mut count = 0u64;
         let mut again = true;
-        if !self.match_regex(site, 0, max_id + 1) {
+        #[cfg(feature = "icnt")]
+        let ic = if unsafe { crate::icnt::ON } { Some(crate::icnt::mark()) } else { None };
+        let r0 = self.match_regex(site, 0, max_id + 1);
+        #[cfg(feature = "icnt")]
+        if let Some(a) = ic {
+            crate::icnt::add(crate::icnt::S_SEARCH, a, crate::icnt::mark());
+        }
+        #[cfg(feature = "icnt")]
+        crate::icnt::count(crate::icnt::S_SEARCH, self.line.buf.len() - self.line.off, r0);
+        if !r0 {
             return;
         }
         let len = self.line.buf.len() - self.line.off;
@@ -709,6 +1028,8 @@ impl<'a> Exec<'a> {
             self.occ.changed();
         } else if !shortcut {
             self.accum.clear();
+            let fuse_known = fuse == 1;
+            let mut fuse = fuse != 2;
             loop {
                 let offset = self.regs[0].0 as usize;
                 let mut matched = self.regs[0].1 as usize - offset;
@@ -736,7 +1057,45 @@ impl<'a> Exec<'a> {
                 }
                 start = offset + matched;
                 last_end = self.regs[0].1 as usize;
-                if !(again && start <= len && self.match_regex(site, start, max_id + 1)) {
+                if !(again && start <= len) {
+                    break;
+                }
+                if fuse {
+                    // (the matches after the first: in one loop, where the regex is a sequence)
+                    fuse = false;
+                    let s0 = start;
+                    // (a sequence that gave up waits: not so much as called)
+                    #[cfg(feature = "icnt")]
+                    let ic = if unsafe { crate::icnt::ON } { Some(crate::icnt::mark()) } else { None };
+                    let done = if fuse_known && self.fuse_waits(site) {
+                        false
+                    } else if max_id == 0 {
+                        self.subst_fused::<false>(cmd, &mut start, &mut count, numb, global)
+                    } else {
+                        self.subst_fused::<true>(cmd, &mut start, &mut count, numb, global)
+                    };
+                    #[cfg(feature = "icnt")]
+                    if let Some(a) = ic {
+                        let m = crate::icnt::mark();
+                        crate::icnt::add(crate::icnt::S_FUSED, a, m);
+                        crate::icnt::eng(self.sc.sites[site].engine.or(self.last_site.and_then(|s| self.sc.sites[s].engine)).unwrap_or(0), 8, a, m, 0);
+                    }
+                    if done {
+                        break;
+                    }
+                    // (a sequence has no empty match: the last one ended where the search goes on)
+                    if start != s0 {
+                        last_end = start;
+                    }
+                }
+                #[cfg(feature = "icnt")]
+                let ic = if unsafe { crate::icnt::ON } { Some(crate::icnt::mark()) } else { None };
+                let r1 = self.match_regex(site, start, max_id + 1);
+                #[cfg(feature = "icnt")]
+                if let Some(a) = ic {
+                    crate::icnt::add(crate::icnt::S_SEARCH, a, crate::icnt::mark());
+                }
+                if !r1 {
                     break;
                 }
             }
@@ -827,6 +1186,7 @@ impl<'a> Exec<'a> {
     }
 
     /// one cycle; Some(status) to quit
+    #[inline(always)]
     fn execute_program(&mut self) -> Option<i32> {
         // (time passes for the members `runs` lets be, if there are any)
         if self.runs.due != u64::MAX {
@@ -835,6 +1195,17 @@ impl<'a> Exec<'a> {
         let mut pc = 0;
         // (what every command needs, in 16 bytes: see `Hot`; one past the last ends the cycle)
         while let Some(&h) = self.hot.get(pc) {
+            #[cfg(feature = "icnt")]
+            let ic0 = crate::icnt::top();
+            #[cfg(feature = "prof")]
+            let t_top = if unsafe { CMD_ON } {
+                let t = Regex::prof_ticks();
+                cmd_close(t);
+                unsafe { cmd_prof(pc)[0] += 1 };
+                t
+            } else {
+                0
+            };
             // (profile: SEDES_PROF_SECS ends a long run early, as if by q, so its counters are printed)
             #[cfg(feature = "prof")]
             unsafe {
@@ -850,6 +1221,11 @@ impl<'a> Exec<'a> {
                 let x = self.replaced as usize;
                 let m = h.chain >> x;
                 if m & 1 != 0 || (m & 4 != 0 && self.runs.watching) {
+                    #[cfg(feature = "icnt")]
+                    unsafe {
+                        crate::icnt::CTX = 2;
+                        crate::icnt::CUR = usize::MAX;
+                    }
                     let r = if x == 0 {
                         self.runs.enter::<0>(pc, &self.sc.engines, &self.line.buf[self.line.off..], &mut self.occ)
                     } else {
@@ -858,6 +1234,10 @@ impl<'a> Exec<'a> {
                     if !self.runs.flip.is_empty() {
                         self.flips();
                     }
+                    #[cfg(feature = "prof")]
+                    if unsafe { CMD_ON } {
+                        unsafe { cmd_prof(pc)[2] += Regex::prof_ticks() - t_top };
+                    }
                     if let Some((j, site)) = r {
                         self.last_site = Some(site);
                         pc = j;
@@ -865,11 +1245,69 @@ impl<'a> Exec<'a> {
                     }
                 }
             }
+            #[cfg(feature = "prof")]
+            let t_addr = if unsafe { CMD_ON } { Regex::prof_ticks() } else { 0 };
+            #[cfg(feature = "icnt")]
+            let ia = ic0.map(|a| {
+                let m = crate::icnt::mark();
+                if h.chain != 0 {
+                    crate::icnt::add(crate::icnt::CHAIN, a, m);
+                }
+                m
+            });
+            #[cfg(feature = "icnt")]
+            unsafe {
+                crate::icnt::CTX = 0
+            };
+            #[cfg(feature = "icnt")]
+            if h.addr == 1 && unsafe { crate::icnt::DOUBLE } {
+                // (what an address costs: it is asked once more, the answer thrown away)
+                self.match_regex(h.site as usize, 0, 0);
+            }
             let sel = match h.addr {
                 0 => true,
-                1 => self.match_regex(h.site as usize, 0, 0),
+                1 => self.match_addr(h.site as usize),
+                3 => self.implied(pc, h.site as usize),
                 _ => self.match_address(pc),
             };
+            #[cfg(feature = "icnt")]
+            if h.addr != 0 || ia.is_some() {
+                use crate::icnt as I;
+                let cat = match h.op {
+                    OP_JUMP => if matches!(self.sc.cmds[pc].kind, Kind::Block(_)) { I::A_BLOCK } else { I::A_B },
+                    OP_S => I::A_S,
+                    OP_T => I::A_T,
+                    _ => I::A_OTHER,
+                };
+                if h.addr != 0 {
+                    I::count(cat, self.line.buf.len() - self.line.off, sel);
+                }
+                if let Some(a) = ia {
+                    let m = I::mark();
+                    if h.addr != 0 {
+                        I::add(cat, a, m);
+                    }
+                    let b = if sel == h.bang {
+                        I::B_NOSEL
+                    } else {
+                        match h.op {
+                            OP_JUMP => I::B_JUMP,
+                            OP_S => I::B_S,
+                            OP_T => I::B_T,
+                            _ => I::B_OTHER,
+                        }
+                    };
+                    unsafe { I::OPEN_AFTER = Some((m, b)) };
+                }
+            }
+            #[cfg(feature = "prof")]
+            if unsafe { CMD_ON } {
+                let t = Regex::prof_ticks();
+                unsafe { cmd_prof(pc)[3] += t - t_addr };
+                if sel != h.bang {
+                    cmd_open(pc, t);
+                }
+            }
             if sel == h.bang {
                 pc = h.next as usize;
                 continue;
@@ -884,7 +1322,17 @@ impl<'a> Exec<'a> {
                     continue;
                 }
                 OP_S => {
+                    #[cfg(feature = "icnt")]
+                    let ic = if unsafe { crate::icnt::ON } { Some(crate::icnt::mark()) } else { None };
+                    #[cfg(feature = "icnt")]
+                    unsafe {
+                        crate::icnt::CTX = 1
+                    };
                     self.do_subst(pc);
+                    #[cfg(feature = "icnt")]
+                    if let Some(a) = ic {
+                        crate::icnt::add(crate::icnt::S_ALL, a, crate::icnt::mark());
+                    }
                     pc = h.next as usize;
                     continue;
                 }
@@ -1049,26 +1497,69 @@ impl<'a> Exec<'a> {
             }
             pc = h.next as usize;
         }
+        #[cfg(feature = "prof")]
+        let t_end = if unsafe { CMD_ON } {
+            let t = Regex::prof_ticks();
+            cmd_close(t);
+            t
+        } else {
+            0
+        };
         if !self.cfg.quiet {
             self.output_ps(None, 0);
+        }
+        #[cfg(feature = "prof")]
+        if unsafe { CMD_ON } {
+            unsafe { CMD_OUTSIDE[1] += Regex::prof_ticks() - t_end };
         }
         None
     }
 
     pub fn run(&mut self) -> i32 {
         let mut status = 0;
-        while self.read_pattern_space(false) {
+        #[cfg(feature = "icnt")]
+        crate::icnt::start();
+        #[cfg(feature = "prof")]
+        unsafe {
+            CMD_ON = std::env::var_os("SEDES_CMDS").is_some();
+            if CMD_ON {
+                *std::ptr::addr_of_mut!(CMD_PROF) = vec![[0; 8]; self.sc.cmds.len() + 1];
+            }
+        }
+        loop {
+            #[cfg(feature = "prof")]
+            let t_read = if unsafe { CMD_ON } { Regex::prof_ticks() } else { 0 };
+            if !self.read_pattern_space(false) {
+                break;
+            }
             #[cfg(feature = "prof")]
             unsafe {
                 PROF_CYCLES += 1;
+                if CMD_ON {
+                    CMD_OUTSIDE[0] += Regex::prof_ticks() - t_read;
+                }
             }
-            if let Some(s) = self.execute_program() {
+            let r = self.execute_program();
+            #[cfg(feature = "icnt")]
+            crate::icnt::close();
+            // (a command that ended the cycle: its time ends here)
+            #[cfg(feature = "prof")]
+            if unsafe { CMD_ON } {
+                cmd_close(Regex::prof_ticks());
+            }
+            if let Some(s) = r {
                 status = s;
                 break;
             }
         }
         self.input.closedown();
         self.flush_all();
+        #[cfg(feature = "icnt")]
+        crate::icnt::report();
+        #[cfg(feature = "icnt")]
+        crate::icnt::report_subs();
+        #[cfg(feature = "icnt")]
+        crate::icnt::report_engines(&self.sc.engine_texts());
         if self.input.bad_count > 0 {
             status = 2;
         }
@@ -1093,6 +1584,56 @@ static mut PROF_LIMIT: Option<(std::time::Instant, f64)> = None;
 static mut PROF_DOUBLE: u8 = 0;
 #[cfg(feature = "prof")]
 pub static mut PROF_KIND: [u64; 6] = [0; 6];
+
+/// profile, per command (`SEDES_CMDS` set): for every command, in ticks,
+/// [0] times its address was asked, [1] times it ran, [2] the chain of
+/// `runs` that starts at it, [3] its address (regexes included), [4] the
+/// command, [5] of that, the regex searches it made (`match_regex`), [6] of
+/// that, the loop of `s///g` (`subst_fused`, searches and replacements),
+/// [7] the regex calls of [5]
+#[cfg(feature = "prof")]
+pub static mut CMD_PROF: Vec<[u64; 8]> = Vec::new();
+#[cfg(feature = "prof")]
+pub static mut CMD_ON: bool = false;
+/// the ticks, calls and fused ticks of regex searches so far (read at the
+/// start and end of a command), and the command still open: its index and
+/// the ticks, searches and fused ticks when it began
+#[cfg(feature = "prof")]
+pub static mut CMD_SEARCH: (u64, u64, u64) = (0, 0, 0);
+#[cfg(feature = "prof")]
+static mut CMD_OPEN: (usize, u64, (u64, u64, u64)) = (usize::MAX, 0, (0, 0, 0));
+/// the ticks of the cycle outside commands: reading a line, the output at the end of a cycle
+#[cfg(feature = "prof")]
+pub static mut CMD_OUTSIDE: [u64; 2] = [0; 2];
+#[cfg(feature = "prof")]
+#[inline(always)]
+fn cmd_prof(pc: usize) -> &'static mut [u64; 8] {
+    unsafe { &mut (&mut *std::ptr::addr_of_mut!(CMD_PROF))[pc] }
+}
+#[cfg(feature = "prof")]
+#[inline(always)]
+fn cmd_close(now: u64) {
+    unsafe {
+        let (pc, t, s0) = CMD_OPEN;
+        if pc != usize::MAX {
+            let s = CMD_SEARCH;
+            let p = &mut cmd_prof(pc);
+            p[1] += 1;
+            p[4] += now - t;
+            p[5] += s.0 - s0.0;
+            p[7] += s.1 - s0.1;
+            p[6] += s.2 - s0.2;
+            CMD_OPEN.0 = usize::MAX;
+        }
+    }
+}
+#[cfg(feature = "prof")]
+#[inline(always)]
+fn cmd_open(pc: usize, now: u64) {
+    unsafe {
+        CMD_OPEN = (pc, now, CMD_SEARCH);
+    }
+}
 
 /// profile: puts the phase of before back when it goes
 #[cfg(feature = "prof")]

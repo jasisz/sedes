@@ -87,9 +87,9 @@ impl Skip {
     pub fn find(&self, rest: &[u8]) -> Option<usize> {
         match self {
             Skip::No | Skip::Unknown => Some(0),
-            Skip::One(a) => memchr::memchr(*a, rest),
-            Skip::Two(a, b) => memchr::memchr2(*a, *b, rest),
-            Skip::Three(a, b, c) => memchr::memchr3(*a, *b, *c, rest),
+            Skip::One(a) => super::find::first::<1>([*a; 3], rest),
+            Skip::Two(a, b) => super::find::first::<2>([*a, *b, 0], rest),
+            Skip::Three(a, b, c) => super::find::first::<3>([*a, *b, *c], rest),
             Skip::Table(t) => rest.iter().position(|&x| t[x as usize]),
         }
     }
@@ -290,9 +290,9 @@ impl Fwd {
         }
         match d >> 2 & 7 {
             0 => None,
-            1 => memchr::memchr((d >> 8) as u8, rest),
-            2 => memchr::memchr2((d >> 8) as u8, (d >> 16) as u8, rest),
-            3 => memchr::memchr3((d >> 8) as u8, (d >> 16) as u8, (d >> 24) as u8, rest),
+            1 => super::find::first::<1>([(d >> 8) as u8; 3], rest),
+            2 => super::find::first::<2>([(d >> 8) as u8, (d >> 16) as u8, 0], rest),
+            3 => super::find::first::<3>([(d >> 8) as u8, (d >> 16) as u8, (d >> 24) as u8], rest),
             _ => {
                 let t = &self.tables[(d >> 8) as usize];
                 rest.iter().position(|&x| !t[x as usize])
@@ -500,6 +500,8 @@ impl Fwd {
 }
 
 pub struct Back {
+    /// a match may end at every place, not only where the pass begins
+    pub all: bool,
     pub w: usize,
     pub trans: Vec<u32>,
     pub cid: Vec<u32>,
@@ -516,6 +518,7 @@ pub struct Back {
 impl Back {
     pub fn new(nfa: &Nfa) -> Back {
         let mut b = Back {
+            all: false,
             w: nfa.ncls + 1,
             trans: Vec::new(),
             cid: Vec::new(),
@@ -621,6 +624,9 @@ impl Back {
                 i
             }
         };
+        if self.all {
+            out.push(0);
+        }
         out.sort_unstable();
         out.dedup();
         let next = if beg { 0 } else { self.intern(out, left) };
