@@ -6,14 +6,14 @@ It exists because of [Sedno](https://github.com/jasisz/sedno), a Lean 4 kernel w
 
 ## Numbers
 
-Against GNU sed 4.10 on an Apple M2 (instructions unless said otherwise):
+Against GNU sed 4.10 on an Apple M2 (instructions unless said otherwise; sedes as of the state table in DESIGN.md, before the last four rounds of 0.4.0, which took more off: see CHANGELOG.md):
 
 | workload | GNU sed | sedes |
 |---|---|---|
-| 230 cycles of Sedno, 12 M regex calls | 120.7 G, 13.4 s, 580 MB | 11.9 G, 1.5 s, 115 MB |
-| 1,838 cycles of Sedno, 89 M regex calls | 923 G, 99.5 s, 884 MB | 80.9 G, 10.3 s, 164 MB |
-| `bench/run.sh`, 20 general scripts | | 2.6× to 273× fewer, median 5.8× |
-| `bench/long.sh`, 600 guarded rules | 275.7 G, 32 s | 13.3 G, 1.1 s |
+| 230 cycles of Sedno, 12 M regex calls | 120.7 G, 13.4 s, 580 MB | 10.2 G, 1.0 s, 98 MB |
+| 1,838 cycles of Sedno, 89 M regex calls | 923 G, 99.5 s, 884 MB | 68.8 G, 6.9 s, 138 MB |
+| `bench/run.sh`, 25 general scripts | | 2.8× to 548× fewer, median 6.8× |
+| `bench/long.sh`, 600 guarded rules | 275.7 G, 32 s | 11.6 G, 0.9 s |
 | a look-up in a megabyte of hold space | 177 ms | 55 µs |
 
 End to end, Sedno checking Lean's `Init.Prelude` on 4 processes takes about 31–36 s on GNU sed and about 9–12 s on sedes: the rest of that pipeline is not sed.
@@ -24,7 +24,7 @@ For every invocation sedes accepts, stdout, the files written by `w` and the exi
 
 Refused today, among others: `-i`, `R`, the escapes `\d \o \x \c`, case conversion in replacements (`\L \U \l \u \E`), and back-references in a few regex shapes where matching GNU's registers exactly would need GNU's own algorithm. Locales other than C are not supported.
 
-The contract is checked by differential fuzzing against GNU sed (about a million cases in the logs of the last round, five generators in `fuzz/`), by 161 cases in `cargo test` with GNU's answers written down, and by GNU sed's own test suite (`gnu-suite/`).
+The contract is checked by differential fuzzing against GNU sed (about a million cases in the logs of the last round, scripts in `fuzz/`), by 243 cases in `cargo test` with GNU's answers written down, by back-reference scripts that once blew up, run with a time bound (`tests/slow/`), and by GNU sed's own test suite (`gnu-suite/`).
 
 Along the way the fuzzer found bugs in GNU sed, in the regex engine gnulib shares with glibc, and in macOS's regex: see [sed-bugs](https://github.com/jasisz/sed-bugs).
 
@@ -41,7 +41,7 @@ One dependency (`memchr`). `--features mi` uses mimalloc; `bench/pgo.sh` builds 
 
 ## Inside
 
-A lazy DFA for the question "does it match, and where does it end", a backtracker with a memo for the registers GNU would give, literal prefilters, and incremental resumption after `N` and `G`. The whole story, with every measurement and every idea that did not work, is in [DESIGN.md](DESIGN.md).
+A lazy DFA for the question "does it match, and where does it end", a backtracker with a memo for the registers GNU would give, literal prefilters, and incremental resumption after `N` and `G`. The whole story, with every measurement and every idea that did not work, is in [DESIGN.md](DESIGN.md); what changed between versions, in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
