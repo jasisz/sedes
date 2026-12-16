@@ -6,15 +6,15 @@ It exists because of [Sedno](https://github.com/jasisz/sedno), a Lean 4 kernel w
 
 ## Numbers
 
-Against GNU sed 4.10 on an Apple M2 (instructions unless said otherwise; sedes as of the state table in DESIGN.md, before the last four rounds of 0.4.0, which took more off: see CHANGELOG.md):
+Against GNU sed 4.10 on an Apple M2 (instructions unless said otherwise; sedes 0.5.0, the least-cycles run of three, on a machine under load; what changed between versions: see CHANGELOG.md):
 
 | workload | GNU sed | sedes |
 |---|---|---|
-| 230 cycles of Sedno, 12 M regex calls | 120.7 G, 13.4 s, 580 MB | 10.2 G, 1.0 s, 98 MB |
-| 1,838 cycles of Sedno, 89 M regex calls | 923 G, 99.5 s, 884 MB | 68.8 G, 6.9 s, 138 MB |
-| `bench/run.sh`, 25 general scripts | | 2.8× to 548× fewer, median 6.8× |
-| `bench/long.sh`, 600 guarded rules | 275.7 G, 32 s | 11.6 G, 0.9 s |
-| a look-up in a megabyte of hold space | 177 ms | 55 µs |
+| 230 cycles of Sedno, 12 M regex calls | 120.7 G, 13.4 s, 580 MB | 9.6 G, 1.2 s, 87 MB |
+| 1,838 cycles of Sedno, 89 M regex calls | 923 G, 99.5 s, 884 MB | 64.6 G, 8.1 s, 121 MB |
+| `bench/run.sh`, 25 general scripts | | 2.7× to 548× fewer, median 7.1× |
+| `bench/long.sh`, 600 guarded rules | 275.7 G, 32 s | 10.7 G, 0.9 s |
+| a look-up in a megabyte of hold space | 177 ms | 50 µs |
 
 End to end, Sedno checking Lean's `Init.Prelude` on 4 processes takes about 31–36 s on GNU sed and about 9–12 s on sedes: the rest of that pipeline is not sed.
 

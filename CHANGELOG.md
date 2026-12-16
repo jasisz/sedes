@@ -1,6 +1,15 @@
 # Changes
 
-Numbers are on an Apple M2 under `LC_ALL=C`; "Sedno declarations" are the heaviest declarations of Lean's `Init.Prelude` checked by [Sedno](https://github.com/jasisz/sedno) on sedes (`_proof_1_1`, `_proof_1_3`, `Nat.two_pow`). Every step is described and measured in [DESIGN.md](DESIGN.md), sections 17 to 23.
+Numbers are on an Apple M2 under `LC_ALL=C`; "Sedno declarations" are the heaviest declarations of Lean's `Init.Prelude` checked by [Sedno](https://github.com/jasisz/sedno) on sedes (`_proof_1_1`, `_proof_1_3`, `Nat.two_pow`). Every step is described and measured in [DESIGN.md](DESIGN.md), sections 17 to 24. Numbers marked "Linux" are from a Debian container on the same M2.
+
+## 0.5.0
+
+Output is unchanged: byte for byte GNU sed 4.10 under `LC_ALL=C`, or a refusal. The same 243 cases in `cargo test` and `tests/slow/`; a new fuzz mode, `fuzz/fuzz.py far`.
+
+- **A regex that is plain text is answered by its text, without automata.** `^text` (without `M`) is compared at the start of the buffer; text of two bytes or more anywhere is looked for by its first bytes and compared where they stand. No groups, no `I`, no back-references; a grown buffer hands the regex to its automata as before. Such regexes no longer keep an automaton (about 2.7 KB each) for the life of the process: 100,000 literal addresses tested once 333 MB → 60 MB; the 230 Sedno cycles 103 MB → 87 MB and the 1,838 cycles 141 MB → 121 MB, at the same time; Sedno's workers on all of `Init` 2.8 GB → 1.8 GB (Linux).
+- **A back-reference behind two loops is searched by its text** (section 24). In `\n.*{v \(-[0-9]*\)|\2}` the bytes after the way out of `.*` end at a second loop, and after that loop stand bytes known once group 2 has matched: those are looked for from the end, and only the ways out whose bytes end where the second loop's run begins are tried. A look-up of 200 real keys ×10 in a hold of 100–300 kB: 0.51 s → 0.04 s user (Linux).
+- **A pattern space that has only grown since it last changed (`G`, `N`) asks its sequence too**, once a growth, before the automaton: a name look-up `\005\(.*\)\n\(.*\)$` after `G` on a 19 kB buffer about 9 µs → 0.3 µs a call. The loop of `s///g` looks for a start of two bytes by both bytes, 64 at a time; the places of a literal start elsewhere are found by memchr, as before (the two-byte search cost the Sedno declarations 2 to 4 %).
+- On the benchmarks of 0.4.0 the instructions and cycles are within 1 % (`bench/long.sh` −2.4 %): these rounds were about memory and about look-ups in long buffers.
 
 ## 0.4.0
 
