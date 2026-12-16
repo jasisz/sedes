@@ -2735,3 +2735,53 @@ committed (`local-data/gate5.sh`, seed 95801: seq 3k debug and 8k, re
 10k, grow 3k, stress 150): DIFF 0.  An earlier gate of a build in
 between had one grow case "time or memory" as well: 741 MB peak for
 n29 to n39 alike, over the fuzzer's 512 MB (local-data/case/g95502).
+
+## 24. Fourteenth round 12-12: a back-reference behind two loops, searched by its text
+
+Sedno's "same text, same name" check (the dedup variant of the
+reachability slice) looks a value up in a hold of 100–300 kB:
+`s/^...\n.*{v \(-[0-9]*\)|\2}.*$/.../`, 40.8 % of a 30 s profile, 182 µs a
+call.  Two costs, about half each (Mac, `sample`): the twin without
+back-references, run over the whole buffer for an end that is the end
+of the buffer anyway; and the ways out of `.*`, found by `{v -` (every
+record) and each compared with `\2` over the long start the texts share.
+
+### `leave_far`
+
+The bytes behind the way out of a loop (`needle`, `{v -`) end at a loop
+again (`[0-9]*`), and behind that one stand bytes known now (`far`:
+`|`, the text of group 2, `}`).  A way out at `r` gets anywhere only
+where `far` stands at `r + k` or later.  Where the second loop is over
+one set, `far` stands right where its run ends: the places of `far`
+are found by memmem from the last down (pieces of 16 kB, forward), the
+run of the set before each is read back to its start `s` (memrchr where
+the set lacks one to three bytes), and only the ways out whose `needle`
+ends in `s..=f` are tried, from the highest down: the order of
+`leave_loop`, without the places between windows, which lead nowhere.
+Where the second loop is of another kind (or over every byte) the last
+place of `far` bounds the ways out, and `leave_loop` goes on as before.
+The longer of `needle` and `far` is looked for: `{D\2 \3|-[0-9]*}`
+(Sedno's index form, `far` = `}`) was 4 to 5 times slower through
+`far`.
+
+### The twin's end
+
+`run_bt_zero` counted the twin as of use when the search ended where
+the twin said it would; an end at the end of the buffer is the one the
+search alone assumes.  Now only an earlier end (or a no) counts, and the
+twin of such a regex is let by as its other uselessness is.
+
+### Measured (sedno-lx, `/usr/bin/time`)
+
+- Repro (whm/sedes-ask, 200 real look-ups × 10): `look2.sed` 0.51 →
+  0.04 s user (wall 0.60 → 0.12, of which I/O ~0.1), 2.7 / 2.8 MB; the
+  index forms `vF.sed`, `v2.sed` the same (0.06–0.07 s).
+- grid_shortest dedup kernel (frozen rch-dedup.kernelf, top0 lines in
+  40 s, 2 runs): 270,875 / 271,591 → 417,470 / 426,838 (+55–57 %), user
+  39 s both, peak 118.6 → 120.9 MB.
+- `Nat.two_pow` slice (icw-base, 4 jobs): check 6.63 → 6.65 s wall,
+  19.32 → 19.40 s user, 73.8 → 74.3 MB, 1528 ACCEPT both.
+
+`fuzz/fuzz.py far`: records whose texts share long starts, records that
+almost have the shape, second loops whose set holds bytes of what
+follows, a group loop (the bound only), `I` (no `far`).

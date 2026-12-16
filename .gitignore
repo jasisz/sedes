@@ -9,3 +9,5 @@ local-data
 target-pgo
 target-mi
 target-cnt
+/target-lx/
+/target-lxbase/

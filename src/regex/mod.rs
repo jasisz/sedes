@@ -74,12 +74,15 @@ macro_rules! icr {
         $e
     };
 }
-/// A regex as the script holds it: the automata are built at the first use.
+/// A regex as the script holds it: the automata are built at the first use,
+/// and never for a regex that is plain text (`alit`).
 #[repr(C)]
 pub struct Regex {
     /// The first bytes of every match (up to `PRE_N` of them; none: 0),
-    /// known once the automata are built: where they do not stand in the
-    /// buffer the answer is no, and nothing of the automata is read.
+    /// known once the automata are built (a regex that is plain text has
+    /// them from its tree, `alit` 3, and no automata): where they do not
+    /// stand in the buffer the answer is no, and nothing of the automata is
+    /// read.
     pre_len: u8,
     pre: [u8; PRE_N],
     /// `pre` is the whole literal start the automaton looks for
@@ -108,6 +111,15 @@ pub struct Regex {
     has_backref: bool,
     /// a union made by `union`: nobody asks for its tree again
     made: bool,
+    /// a regex that is plain text, answered by the text without automata:
+    /// 0 not looked at yet; 1 `^text` (no M), compared at the start of the
+    /// buffer; 3 text of two bytes or more anywhere, looked for by its first
+    /// bytes (`pre`) and compared where they stand; 2 neither (or a grown
+    /// buffer came: the automata answer from then on).  No groups, no I, no
+    /// back-references.  (A script of node pages has tens of thousands of
+    /// such addresses: automata for each cost ~2.7 KB that stay to the end.)
+    alit: u8,
+    alit_text: Option<Box<[u8]>>,
     eng: Option<Box<Engine>>,
     /// the regex as one sequence, if it is one (`seq.rs`); the bytes for
     /// it are those of the four flags above, which stood at the end
@@ -129,7 +141,7 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
+            nsub: p.nsub, asserts: p.shape & (parse::SH_ANCHOR | parse::SH_WORD) != 0, ast: p.ast, multiline, icase, has_backref: p.has_backref, made: false, alit: 0, alit_text: None, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
     }
     #[inline]
     pub fn exec(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
@@ -148,6 +160,9 @@ impl Regex {
     #[inline(always)]
     fn exec_as<const IN: bool>(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
         if self.eng.is_none() {
+            if self.alit != 2 {
+                return self.exec_alit(buf, from, mode, regs, occ);
+            }
             self.build();
         }
         if occ.grown {
@@ -610,6 +625,55 @@ impl Regex {
                 }
             }
         }
+        let mut from = from;
+        if self.seq_modes & SEQ_ANCHORED == 0 && k == 0 && self.seq_modes >> mode as u8 & 1 != 0 && self.en_epoch != ep {
+            // A sequence that is not anchored, and no search of the
+            // automaton of this epoch to go on from: the rule of an
+            // anchored one.  The sequence is asked once an epoch; after its
+            // "no" the automaton makes the searches of this epoch (and keeps
+            // its state for the growth that follows).  Where it gives up,
+            // the automaton goes on from the place it came to.
+            if let Some(s) = self.seq.as_mut() {
+                if s.missed != ep {
+                    if s.wait > 0 {
+                        s.wait -= 1;
+                    } else {
+                        #[cfg(feature = "prof")]
+                        let t = unsafe { ticks() };
+                        match s.exec_from(buf, from, mode as u8, regs, occ) {
+                            Some(r) => {
+                                #[cfg(feature = "prof")]
+                                {
+                                    self.prof.0 += 1;
+                                    self.prof.1 += unsafe { ticks() } - t;
+                                    self.prof.2 += r as u64;
+                                    self.prof_bytes += (buf.len() - from) as u64;
+                                }
+                                #[cfg(debug_assertions)]
+                                {
+                                    let mut r0 = Regs::new();
+                                    let e = self.eng.as_mut().unwrap();
+                                    let keep = e.keep;
+                                    e.keep = false;
+                                    let want = e.exec(buf, from, usize::MAX, mode, &mut r0, occ);
+                                    e.keep = keep;
+                                    assert_eq!(want, r, "sequence (grown, not anchored): another answer");
+                                    if want && mode != Mode::Bool {
+                                        assert_eq!(r0, *regs, "sequence (grown, not anchored): another match");
+                                    }
+                                }
+                                if !r {
+                                    self.seq.as_mut().unwrap().missed = ep;
+                                }
+                                return r;
+                            }
+                            // (no match begins before the place the sequence came to)
+                            None => from = s.resume,
+                        }
+                    }
+                }
+            }
+        }
         if self.en_epoch == ep {
             // (the automaton goes on from where it stood, if this is the same search)
         } else if k != 0 {
@@ -631,6 +695,25 @@ impl Regex {
                 self.np_epoch = ep;
                 self.np_upto = buf.len();
                 return false;
+            }
+            // A decided sequence is tried at the places of the literal
+            // start, once an epoch as above: after its "no" the automaton
+            // makes the searches of this epoch.
+            if self.seq_modes >> (4 + mode as u8) & 1 != 0 && self.seq.as_ref().map_or(false, |s| s.missed != ep) && !self.seq_waits() {
+                match self.exec_seq_at(buf, from, at, mode, regs, occ) {
+                    Ok(r) => {
+                        if !r {
+                            self.seq.as_mut().unwrap().missed = ep;
+                        }
+                        return r;
+                    }
+                    // (no match begins before `b`, and the literal start stands there)
+                    Err(b) if b != usize::MAX => {
+                        from = b;
+                        at = b;
+                    }
+                    Err(_) => {}
+                }
             }
             if !self.pre_whole {
                 at = usize::MAX;
@@ -719,6 +802,102 @@ impl Regex {
     #[cfg(feature = "prof")]
     pub fn kind(&self) -> u8 {
         if self.has_backref { 2 } else if self.eng.as_ref().map_or(false, |e| e.nfa.only_at_zero) { 1 } else { 0 }
+    }
+    /// A regex that is plain text (`alit`) is answered by the text: `^text`
+    /// matches where the buffer begins with it (a search from further on
+    /// finds nothing, as `^` does not match there); text anywhere matches at
+    /// its leftmost place.  Any other regex is built as before.
+    #[inline(never)]
+    fn exec_alit(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        let r = self.exec_alit_as(buf, from, mode, regs, occ);
+        #[cfg(debug_assertions)]
+        if self.eng.is_none() {
+            // (debug builds ask the automata of a twin too)
+            let mut tw = Regex::new(parse::Parsed { ast: self.ast.clone(), nsub: self.nsub, has_backref: false, nullable_loop: false, backref_unsafe: false, nodes: 0, shape: if self.asserts { parse::SH_ANCHOR } else { 0 } }, self.multiline, self.icase);
+            tw.alit = 2;
+            let mut r0 = Regs::new();
+            let want = tw.exec(buf, from, mode, &mut r0, occ);
+            assert_eq!(want, r, "plain text: another answer");
+            if want && mode != Mode::Bool {
+                assert_eq!(r0[0], regs[0], "plain text: another match");
+            }
+        }
+        r
+    }
+    #[inline(always)]
+    fn exec_alit_as(&mut self, buf: &[u8], from: usize, mode: Mode, regs: &mut Regs, occ: &mut Occ) -> bool {
+        if self.alit == 0 {
+            self.alit = 2;
+            if !self.multiline && !self.icase && !self.has_backref && self.nsub == 0 && !self.made {
+                if let Some(t) = anchored_literal(&self.ast) {
+                    self.alit = 1;
+                    self.alit_text = Some(t.into_boxed_slice());
+                }
+            }
+            // (text anywhere: looked for by its first bytes, as `build` would
+            // have it, `pre`; the rest is compared where they stand)
+            if self.alit == 2 && !self.icase && !self.has_backref && self.nsub == 0 && !self.made && !self.asserts {
+                let mut t = Vec::new();
+                if literal(&self.ast, &mut t) && t.len() >= 2 {
+                    let k = t.len().min(PRE_N);
+                    self.pre[..k].copy_from_slice(&t[..k]);
+                    self.alit = 3;
+                    self.alit_text = Some(t.into_boxed_slice());
+                }
+            }
+            if self.alit == 2 {
+                self.build();
+                return self.exec_as::<false>(buf, from, mode, regs, occ);
+            }
+        }
+        if self.alit == 3 {
+            if occ.grown {
+                // (the search of a grown buffer goes on from where it stood: the automata's)
+                self.pre = [0; PRE_N];
+                self.alit = 2;
+                self.build();
+                return self.exec_as::<false>(buf, from, mode, regs, occ);
+            }
+            let n = self.alit_text.as_ref().unwrap().len();
+            let k = n.min(PRE_N);
+            let mut q = from;
+            loop {
+                if q > buf.len() {
+                    return false;
+                }
+                let at = self.starts(buf, q, k, occ);
+                if at == usize::MAX {
+                    return false;
+                }
+                if n <= PRE_N || buf[at..].starts_with(self.alit_text.as_deref().unwrap()) {
+                    if mode != Mode::Bool {
+                        regs.clear();
+                        regs.push((at as isize, (at + n) as isize));
+                    }
+                    return true;
+                }
+                q = at + 1;
+            }
+        }
+        let t = self.alit_text.as_deref().unwrap();
+        let hit = from == 0 && buf.len() >= t.len() && &buf[..t.len()] == t;
+        match mode {
+            Mode::Bool => {}
+            Mode::Span => {
+                if hit {
+                    regs.clear();
+                    regs.push((0, t.len() as isize));
+                }
+            }
+            Mode::Caps => {
+                regs.clear();
+                regs.resize(1, (-1, -1));
+                if hit {
+                    regs[0] = (0, t.len() as isize);
+                }
+            }
+        }
+        hit
     }
     #[cold]
     fn build(&mut self) {
@@ -875,6 +1054,7 @@ impl Regex {
         match &self.eng {
             // (the literal start is looked for before any automaton is read)
             _ if self.pre_len != 0 => 1,
+            None if self.alit == 1 || self.alit == 3 => 1,
             None => 32,
             Some(e) if e.has_backref => 64,
             Some(e) => 64 >> e.fwd.wshift,
@@ -900,7 +1080,7 @@ impl Regex {
             prof: (0, 0, 0, Vec::new()),
             #[cfg(feature = "prof")]
             prof_bytes: 0,
-            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
+            nsub: 0, asserts: true, ast: parts.pop().unwrap_or(parse::Ast::Empty), multiline, icase: false, has_backref: false, made: true, alit: 0, alit_text: None, eng: None, pre_len: 0, pre: [0; PRE_N], pre_whole: false, all_lit: false, has_inner: false, in_wait: 0, np_from: 0, np_epoch: 0, np_upto: 0, en_epoch: 0, inner: None, seq: None, seq_modes: 0, seq_looked: false }
     }
 }
 
@@ -1146,6 +1326,38 @@ fn at_end(rest: &[u8], pre: &[u8]) -> bool {
 
 /// The bytes every match of `t` begins with, appended to `out`.  true: `t`
 /// matches exactly those bytes, so what follows `t` goes on from there.
+/// `^` (no M) followed by literal text and nothing else: the text
+fn anchored_literal(t: &parse::Ast) -> Option<Vec<u8>> {
+    use parse::Ast::*;
+    fn flat<'a>(t: &'a parse::Ast, out: &mut Vec<&'a parse::Ast>) {
+        match t {
+            Cat(a, b) => {
+                flat(a, out);
+                flat(b, out);
+            }
+            _ => out.push(t),
+        }
+    }
+    let mut parts = Vec::new();
+    flat(t, &mut parts);
+    match parts.first() {
+        Some(Assert(parse::Assert::Bol)) => {}
+        _ => return None,
+    }
+    let mut text = Vec::new();
+    for p in &parts[1..] {
+        match p {
+            Lit(v) => text.extend_from_slice(v),
+            Set(st) => match parse::one_byte(st) {
+                Some(c) => text.push(c),
+                None => return None,
+            },
+            Empty => {}
+            _ => return None,
+        }
+    }
+    Some(text)
+}
 fn literal(t: &parse::Ast, out: &mut Vec<u8>) -> bool {
     use parse::Ast::*;
     match t {
@@ -2718,7 +2930,10 @@ impl Engine {
                 st.tw_backoff = 0;
                 st.tw_wait = 0;
             }
-        } else if best_end == bound {
+        } else if best_end == bound && bound < buf.len() as isize {
+            // (an end the twin gave that the search alone would not have
+            // stopped at: a match that ends the buffer is the longest
+            // there can be either way)
             st.tw_streak = 0;
             st.tw_backoff = 0;
         } else {
@@ -3831,13 +4046,22 @@ impl<'a> Bt<'a> {
             return;
         }
         if nk != NK_NONE {
-            self.needle(b, 0);
+            let (at, touched) = self.needle(b, 0);
             let k = self.st.needle.len();
             debug_assert!(nk == NK_ASK || k > 1);
             if k > 0 {
                 // only where those bytes stand (and end by `limit`) can the way out get anywhere
                 let needle = std::mem::take(&mut self.st.needle);
                 let mut end = std::cmp::min(q_top + k, limit);
+                // (and only where what stands behind a second loop does)
+                match self.leave_far(node, b, pos, q, &needle, at, touched, end, limit) {
+                    None => {}
+                    Some(None) => {
+                        self.st.needle = needle;
+                        return;
+                    }
+                    Some(Some(e)) => end = e,
+                }
                 // (the bytes searched past the first BT_SCAN are taken from
                 // the steps the search has left, as `can_leave` does: a
                 // search without the memory that searches far at every
@@ -3907,6 +4131,143 @@ impl<'a> Bt<'a> {
             }
             r -= 1;
         }
+    }
+    /// The way out `b` of the loop `node` at `r`, as `leave_loop` tries
+    /// it: true, stop.
+    #[inline]
+    fn try_way(&mut self, node: u32, b: u32, r: usize, q: usize) -> bool {
+        if r < q && r + 32 > q && self.memo && self.mark(node, r) {
+            return false;
+        }
+        let mark = self.st.trail_id.len();
+        self.dfs(b, r);
+        if self.done {
+            return true;
+        }
+        self.unwind(mark);
+        false
+    }
+    /// The ways out of the loop `node` (run from `pos`, to `q`) when the
+    /// bytes behind it, `needle` (`k` of them, to the node `at`), end at
+    /// a loop again, and behind that loop stand bytes known now (`far`:
+    /// single bytes and the text of a group closed before, which the
+    /// back-reference asks for again: `.*{v \(-[0-9]*\)|\2}`).  A way out
+    /// at `r` gets anywhere only where `far` stands at `r + k` or later.
+    ///
+    /// Where the second loop is over one set of bytes, `far` stands right
+    /// where its run ends: after bytes of the set only, from `r + k` on.
+    /// So the places of `far` are found from the last one down (a search
+    /// for many bytes, at the speed of memchr), the run of the set before
+    /// each is read back to where it begins, `s`, and only the ways out
+    /// whose `needle` ends in `s..=f` are tried: from the highest down, as
+    /// `leave_loop` tries them all.  A way out between two such windows
+    /// has no `far` where its second loop can be left, and leads nowhere.
+    /// Where the loop is another, only the last place of `far` is known
+    /// to bound the ways out: their `needle` ends by it.
+    ///
+    /// None: no such loop (nothing done); Some(None): every way out was
+    /// tried, or the search stopped; Some(Some(e)): the ways out to try
+    /// are those whose `needle` ends by `e`.
+    #[allow(clippy::too_many_arguments)]
+    fn leave_far(&mut self, node: u32, b: u32, pos: usize, q: usize, needle: &[u8], at: u32, touched: u64, end: usize, limit: usize) -> Option<Option<usize>> {
+        let b2 = match self.nfa.st[at as usize] {
+            St::Split(_, b2) if self.st.heads[at as usize] != u64::MAX => b2,
+            _ => return None,
+        };
+        let touched = touched | self.st.heads[at as usize];
+        // (the caller has taken the needle: this one is written in its place)
+        self.needle(b2, touched);
+        let far = std::mem::take(&mut self.st.needle);
+        let k = needle.len();
+        let k2 = far.len();
+        // (the longer bytes are looked for: they stand at fewer places, as
+        // a rule.  `{D\2 \3|-[0-9]*}`, where `far` is `}` alone, is 4 to 5
+        // times slower through `far`)
+        if k2 <= k {
+            self.st.needle = far;
+            return None;
+        }
+        // (a loop over every byte bounds nothing but by the last place)
+        let set = {
+            let l = &self.st.loops[at as usize];
+            if l.rkind != LV_NONE && l.rkind != LV_ALL { Some((l.rkind, l.rb, l.rset)) } else { None }
+        };
+        // `far` begins at `pos + k` or later and ends by `limit`
+        let lo_f = pos + k;
+        if limit < lo_f + k2 {
+            self.st.needle = far;
+            return Some(None);
+        }
+        const PIECE: usize = 1 << 14;
+        let finder = memchr::memmem::Finder::new(&far);
+        let mut found = std::mem::take(&mut self.st.found);
+        // the places of `far` still to look at: [lo_f, fh); the ways out
+        // still to try: those whose `needle` ends by `hi`
+        let mut fh = limit - k2 + 1;
+        let mut hi = end;
+        let mut work = 0usize;
+        let mut out = Some(None);
+        'pieces: while fh > lo_f && hi >= lo_f {
+            let lo = std::cmp::max(lo_f, fh.saturating_sub(PIECE));
+            found.clear();
+            let hay = &self.buf[lo..fh + k2 - 1];
+            work += 64 + hay.len() / 4;
+            let mut a = 0;
+            while let Some(i) = finder.find(&hay[a..]) {
+                found.push((lo + a + i) as u32);
+                a += i + 1;
+            }
+            for x in (0..found.len()).rev() {
+                let f = found[x] as usize;
+                if f >= fh {
+                    continue;
+                }
+                let (kind, rb, set) = match &set {
+                    Some(s) => s,
+                    None => {
+                        out = Some(Some(std::cmp::min(hi, f)));
+                        break 'pieces;
+                    }
+                };
+                // back over the run to its start (where the set lacks one
+                // to three bytes: to the last of them)
+                let back = &self.buf[lo_f..f];
+                let s = lo_f
+                    + match *kind {
+                        LV_ONE => memchr::memrchr(rb[0], back).map_or(0, |i| i + 1),
+                        LV_TWO => memchr::memrchr2(rb[0], rb[1], back).map_or(0, |i| i + 1),
+                        LV_THREE => memchr::memrchr3(rb[0], rb[1], rb[2], back).map_or(0, |i| i + 1),
+                        _ => back.iter().rposition(|&c| !parse::set_has(set, c)).map_or(0, |i| i + 1),
+                    };
+                work += (f - s) / 4;
+                // the ways out r whose `needle` ends in s..=min(f, hi)
+                let mut e = std::cmp::min(f, hi);
+                while e >= s {
+                    match memchr::memrchr(needle[0], &self.buf[s - k..e - k + 1]) {
+                        Some(i) => {
+                            let r = s - k + i;
+                            work += 8 + k;
+                            if &self.buf[r..r + k] == needle && self.try_way(node, b, r, q) {
+                                break 'pieces;
+                            }
+                            if r + k == s {
+                                break;
+                            }
+                            e = r + k - 1;
+                        }
+                        None => break,
+                    }
+                }
+                // (s >= lo_f > 0)
+                hi = s - 1;
+                fh = s;
+            }
+            fh = std::cmp::min(fh, lo);
+        }
+        self.st.found = found;
+        self.st.needle = far;
+        self.steps = self.steps.saturating_sub((work / BT_STEP) as u64);
+        out
     }
     fn dfs(&mut self, mut node: u32, mut pos: usize) {
         loop {

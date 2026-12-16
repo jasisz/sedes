@@ -78,6 +78,10 @@ pub struct Seq {
     pub det: bool,
     /// the byte every match begins with (not anchored: the first element is `Byte`)
     pub first: u8,
+    /// the bytes that can stand right after `first` in a match, when the
+    /// second element is one byte or a set of two or three (how many, 0:
+    /// not known so; the bytes)
+    pub second: (u8, [u8; 3]),
     /// in the list without groups and in the one with them: the element
     /// that, when the first repetition has come to the end of the buffer,
     /// fails there for want of a byte (255: none)
@@ -342,6 +346,18 @@ impl Seq {
                 0
             }
         };
+        let second = match ops.get(1) {
+            Some(Op::Byte(c)) => (1, [*c; 3]),
+            Some(Op::Class(k)) => {
+                let m: Vec<u8> = (0..=255u8).filter(|&b| parse::set_has(&sets[*k as usize], b)).collect();
+                if m.len() <= 3 {
+                    (m.len() as u8, [m[0], m[m.len() - 1], m[m.len() / 2]])
+                } else {
+                    (0, [0; 3])
+                }
+            }
+            _ => (0, [0; 3]),
+        };
         let is_run = |o: &Op| matches!(o, Op::RunByte(_) | Op::RunNot(_) | Op::RunNot2(..) | Op::RunNot3(..) | Op::RunClass(_) | Op::RunAll | Op::Past(_));
         let never = |l: &[Op]| -> u8 {
             let fr = match l.iter().position(is_run) {
@@ -361,7 +377,7 @@ impl Seq {
         if cops.len() != ops.len() {
             ops.extend_from_slice(&cops);
         }
-        Some(Seq { all: ops.into(), plain, sets: sets.into(), nsub: nsub as u16, anchored, ended, det, first, never_at, wait: 0, backoff: 0, owed: 0, resume: 0, missed: u64::MAX })
+        Some(Seq { all: ops.into(), plain, sets: sets.into(), nsub: nsub as u16, anchored, ended, det, first, second, never_at, wait: 0, backoff: 0, owed: 0, resume: 0, missed: u64::MAX })
     }
 
     /// The elements without the groups (0) or with them (1).
@@ -784,6 +800,19 @@ pub fn find_byte(buf: &[u8], mut p: usize, c: u8) -> Option<usize> {
         k += 1;
     }
     memchr::memchr(c, &buf[p..]).map(|x| p + x)
+}
+
+impl Seq {
+    /// The next place at or after `p` where a match can begin: its first
+    /// byte, and the second where that is known (`find::pair`).
+    #[inline(always)]
+    pub fn next_place(&self, buf: &[u8], p: usize) -> Option<usize> {
+        if self.second.0 == 1 {
+            super::find::pair::<1>(self.first, self.second.1, buf, p)
+        } else {
+            find_byte(buf, p, self.first)
+        }
+    }
 }
 
 /// The most bytes a run gives back to the elements after it (`Op::Give`).

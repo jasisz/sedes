@@ -1,6 +1,6 @@
 //! The interpreter, after GNU sed 4.10 execute.c: same order of effects.
 
-use crate::regex::seq::{find_byte, Tried};
+use crate::regex::seq::Tried;
 #[allow(unused_imports)]
 use crate::regex::Regex;
 use crate::regex::{Mode, Occ, Regs};
@@ -835,11 +835,10 @@ impl<'a> Exec<'a> {
         let mut from = begin;
         let mut look = begin;
         let mut debt = seq.owed();
-        let first = seq.first;
         // how far the buffer has been passed
         let mut reach;
         let done = loop {
-            let cand = match find_byte(buf, look, first) {
+            let cand = match seq.next_place(buf, look) {
                 Some(c) => c,
                 None => {
                     reach = buf.len();

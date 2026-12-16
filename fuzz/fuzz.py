@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential fuzz of sedes against GNU sed.
 
-  fuzz.py MODE N SEED [SEDES [GSED]]     MODE: re | cmd | run | grow | look
+  fuzz.py MODE N SEED [SEDES [GSED]]     MODE: re | cmd | run | grow | look | far
 
 A case is one script and one input; both seds run it with LC_ALL=C and must
 give the same stdout and exit status.  Outcomes: same, both reject the script,
@@ -281,6 +281,42 @@ def look_case():
     for _ in range(rnd.randint(1, 8)): lines.append('%s %s' % (key(), subject()))
     return opts + ['\n'.join(cmds)], [('\n'.join(lines) + '\n').encode()]
 
+def far_case():
+    r"""A back-reference to a group's text behind a loop, a second loop and
+    a run of bytes before it: `\n.*{v \(-[0-9]*\)|\2}` (`leave_far`).
+    Long holds of records whose texts share long starts, records that
+    are almost the shape (no `{v`, a `-` missing, other bytes in the
+    digits), and loops whose set holds bytes of what follows."""
+    stem = ''.join(pick('ab-:') for _ in range(rnd.randint(0, 12)))
+    text = lambda: stem[:rnd.randint(0, len(stem))] + ''.join(pick('ab-:}|') for _ in range(pick([0, 1, 2, 3, 6])))
+    num = lambda: '-' * pick([1, 1, 1, 0, 2]) + ''.join(pick('0123456789' * 3 + 'a|') for _ in range(pick([0, 1, 2, 4])))
+    def rec():
+        r = rnd.random()
+        if r < 0.75: return '{v %s|%s}' % (num(), text())
+        if r < 0.85: return '%s|%s}' % (pick(['x', '{', '{v', 'v -1', '']), text())
+        return '{v %s %s|%s}' % (num(), num(), text())
+    res = ['^\\([^ ]*\\) \\(.*\\)\\n.*{v \\(-[0-9]*\\)|\\2}.*$', '^\\([^ ]*\\) \\(.*\\)\\n.*{v \\(-[0-9]*\\)|\\2}',
+           '^[^ ]* \\(.*\\)\\n.*{v \\([-0-9]*\\)|\\1}', '^[^ ]* \\(.*\\)\\n.*v\\([^|]*\\)|\\1', '^[^ ]* \\(.*\\)\\n.*{\\([^}]*\\)\\1}',
+           '^[^ ]* \\(.*\\)\\n.*{v \\(-[0-9]\\)*|\\1}', '^[^ ]* \\(.*\\)\\n.*{v -[ab0-9]*|\\1}', '^[^ ]* \\(.*\\)\\n.*{v[ -]*[0-9]*|\\1}.*',
+           '\\([ab]b*\\)\\n.*{v -[0-9]*|\\1}', '^\\([^ ]*\\) \\(.*\\)\\n.*{\\(v -[0-9]*\\)|\\2}.*\\3', '^[^ ]* \\(.*\\)\\n.*\\n.*{v -[0-9]*|\\1}',
+           '^\\(.\\)[^ ]* \\(.*\\)\\n.*{v \\1*-[0-9]*|\\2}', '^[^ ]* \\(.*\\)\\n.*{v -[0-9|]*|\\1}', '^[^ ]* \\(.*\\)\\n.*{v -[0-9]*|\\1\\(}\\|$\\)',
+           '^[^ ]* \\(.*\\)\\n\\(.*\\){v -\\([0-9]*\\)|\\1}\\(.*\\)$', '^[^ ]* \\(.*\\)\\n.*\\({v -[0-9]*|\\1}\\)*$', '^[^ ]* \\([^ ]*\\) \\(.*\\)\\n.*{v -[0-9]*|\\1\\2}']
+    cmds = ['/^{\\|^[x{v]/{\nH\nd\n}', 'G']
+    for _ in range(rnd.randint(1, 2)):
+        re = pick(res)
+        r = rnd.random()
+        if r < 0.7: cmds.append('s/%s/%s/%s' % (re, pick(['<\\1|\\2>', '[&]', '\\1=\\2', 'X', '<\\3>']), pick(['', '', 'g', 'p', 'I', 'M'])))
+        else: cmds.append('/%s/%s' % (re, pick(['p', '!d', 's//<&>/'])))
+    cmds.append(pick(['s/\\n.*//', 'P', 's/^/./']))
+    lines = [rec() for _ in range(rnd.randint(4, 120))]
+    if rnd.random() < 0.3: lines.append('x' * 70)
+    for _ in range(rnd.randint(1, 6)):
+        t = text() if rnd.random() < 0.5 else pick(lines).split('|', 1)[-1].rstrip('}')
+        lines.insert(rnd.randint(0, len(lines)), '%s %s' % (pick(['k', 'ab', 'b']), t) + (' ' + text() if rnd.random() < 0.2 else ''))
+    opts = ['-n'] if rnd.random() < 0.2 else []
+    return opts + ['\n'.join(cmds)], [('\n'.join(lines) + '\n').encode()]
+
+
 # A case must not outlive the fuzzer: when the fuzzer is ended (a guard, a
 # kill of the chain it runs in) it kills the sed it is waiting for, and a
 # sed whose fuzzer was killed outright stops by itself at 30 s of CPU.
@@ -331,7 +367,7 @@ open(os.path.join(tmp, 'r1'), 'wb').write(b'R1 line\nR1 no newline')
 rnd_stdin = [False]
 bad = same = reject = refused = hit = gtimeout = 0
 for i in range(n):
-    args, files = re_case() if mode == 're' else run_case() if mode == 'run' else grow_case() if mode == 'grow' else look_case() if mode == 'look' else cmd_case()
+    args, files = re_case() if mode == 're' else run_case() if mode == 'run' else grow_case() if mode == 'grow' else look_case() if mode == 'look' else far_case() if mode == 'far' else cmd_case()
     rnd_stdin[0] = rnd.random() < 0.5
     if os.environ.get('FUZZ_TRACE'): open(os.environ['FUZZ_TRACE'], 'w').write(repr((i, args, files)))
     a = run(gsed, args, files)

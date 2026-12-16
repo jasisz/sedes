@@ -82,7 +82,12 @@ for i in range(n):
     loop_s = 's/%s/%s/' % (r, calm)
     cmd = pick([s, s, s, s, s + ';s/a/b/;' + s, s + ';ta;s/^/N/;:a', 'H;$!d;x;' + s, '$!N;s/%s/%s/%s;P;D' % (r, calm, flags), ':a;' + loop_s + ';ta' if flags == 'g' and pick([0, 1]) else s,
                 '/%s/!d' % r, s + ';s//Z/', s + ';s//Z/g', 'G;' + s, 'N;N;' + s])
-    if rnd.random() < 0.12:
+    if os.environ.get('SEQ_GROWN'):
+        # (SEQ_GROWN=1) only pattern spaces that have grown at their end since they last changed (`G`, `N`): the
+        # searches of such an epoch go on from what the ones before found
+        cmd = pick(['G;' + s, 'G;G;' + s, 'N;N;' + s, '$!N;s/%s/%s/%s;P;D' % (r, calm, flags), 'G;/%s/!d' % r, 'x;G;' + s,
+                    ':a;$!N;/%s/!ba;%s' % (r, s), ':a;$!{N;/%s/!ba};%s' % (r, s), 'G;/%s/s//<&>/' % r, 'h;G;G;/%s/!s/^/-/;%s' % (r, s)])
+    elif rnd.random() < 0.12:
         # an address that the regex of its `s` implies (or nearly): the same regex, a wider set, `.*` for a back-reference
         k = g + 1
         body = pick(['a*', '[ab]*', '[^ ]*', 'b', '[ab]', '.*', '[0-9]*'])
